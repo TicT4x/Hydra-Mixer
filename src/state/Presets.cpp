@@ -22,7 +22,8 @@ Library& lib()
 juce::String legal (const juce::String& s)
 {
     auto t = juce::File::createLegalFileName (s.trim()).trim();
-    return t.isEmpty() ? juce::String ("Unnamed") : t;
+    // Only dots ("..", a vendor name from a plugin) would be a path step out of the folder.
+    return t.isEmpty() || t.containsOnly (".") ? juce::String ("Unnamed") : t;
 }
 
 /** Plugin description stored in an fx clip, if it holds a plugin. */

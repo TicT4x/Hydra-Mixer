@@ -98,6 +98,8 @@ bool Updater::pickRelease (const juce::var& json, const juce::String& current, b
         {
             const juce::String name = a["name"].toString();
             if (! (name.startsWithIgnoreCase ("HydraMixer-") && name.endsWithIgnoreCase ("-win64.exe"))) continue;
+            // Only from GitHub itself (the API lists it, the file comes from there or its CDN by redirect).
+            if (! a["browser_download_url"].toString().startsWith ("https://github.com/")) continue;
             Release rel;
             rel.tag = tag;
             rel.version = tag.startsWithIgnoreCase ("v") ? tag.substring (1) : tag;
@@ -175,9 +177,14 @@ void Updater::download()
     {
         auto dir = install::installDir();
         if (! dir.createDirectory()) dir = juce::File::getSpecialLocation (juce::File::tempDirectory);
-        const auto part = dir.getChildFile ("update-" + rel.version + ".part");
-        const auto exe = dir.getChildFile ("HydraMixer-" + rel.version + "-win64.exe");
+        // The version comes from the tag name: only as a file name, never as a path.
+        const auto ver = juce::File::createLegalFileName (rel.version).replace ("..", "_");
+        const auto part = dir.getChildFile ("update-" + ver + ".part");
+        const auto exe = dir.getChildFile ("HydraMixer-" + ver + "-win64.exe");
         juce::String error;
+        // Without the checksum GitHub gives for every asset, the file cannot be checked: no update (it would be run).
+        if (rel.sha256.length() != 64) error = "GitHub gave no checksum for this release";
+        if (error.isEmpty())
         {
             auto stream = juce::URL (rel.url).createInputStream (juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inAddress)
                                                                     .withConnectionTimeoutMs (20000)
@@ -206,7 +213,7 @@ void Updater::download()
                 if (error.isEmpty() && rel.size > 0 && done != rel.size) error = "Download incomplete";
             }
         }
-        if (error.isEmpty() && rel.sha256.isNotEmpty() && sha256Of (part, cancel) != rel.sha256)
+        if (error.isEmpty() && sha256Of (part, cancel) != rel.sha256)
             error = cancel.load() ? "Cancelled" : "The download is damaged (checksum differs)";
         if (error.isEmpty())
         {

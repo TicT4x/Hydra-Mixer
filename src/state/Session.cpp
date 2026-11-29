@@ -295,9 +295,6 @@ bool Session::load (const juce::File& f)
         prefs.setupDone = app->getBoolAttribute ("setupDone", true);   // sessions from before the wizard: set up
         prefs.tour = app->getStringAttribute ("tour");
     }
-    // Renamed devices belong to this PC, not to the file: an imported session adds its entries but never
-    // drops the ones we know (their original names would be lost).
-    // Like the renames: endpoints hidden on this PC are only ever added (so they can be shown again).
     if (auto* app = root->getChildByName ("APP"))
         if (app->hasAttribute ("netDeviceId")) prefs.netDeviceId = app->getStringAttribute ("netDeviceId");
     if (auto* nt = root->getChildByName ("NETTRUST"))
@@ -307,6 +304,9 @@ bool Session::load (const juce::File& f)
             if (const auto id = e->getStringAttribute ("id"); id.isNotEmpty())
                 prefs.netTrusted.add (id + "|" + juce::String (e->getIntAttribute ("kind")) + "|" + e->getStringAttribute ("name"));
     }
+    // Renamed devices belong to this PC, not to the file: an imported session adds its entries but never
+    // drops the ones we know (their original names would be lost). Like the renames: endpoints hidden on this
+    // PC are only ever added (so they can be shown again).
     if (auto* vh = root->getChildByName ("VACHIDDEN"))
         for (auto* e : vh->getChildWithTagNameIterator ("ENDPOINT"))
             if (const auto id = e->getStringAttribute ("id"); id.isNotEmpty() && ! std::count (vacHidden.begin(), vacHidden.end(), id))

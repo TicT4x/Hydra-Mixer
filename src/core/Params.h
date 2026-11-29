@@ -36,6 +36,8 @@ public:
     /** external = set by a MIDI controller: not recorded as an undo step (see UndoHistory). */
     void set (float v, bool external = false) noexcept
     {
+        // NaN / inf (a damaged session, scene or preset file: "nan" parses) pass jlimit and would reach the DSP.
+        if (! std::isfinite (v)) return;
         v = juce::jlimit (range.start, range.end, v);
         if (type == ParamType::Toggle)
             v = v >= 0.5f ? 1.0f : 0.0f;
