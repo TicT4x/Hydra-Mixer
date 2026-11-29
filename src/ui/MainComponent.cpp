@@ -3,11 +3,13 @@
 #include "CableManager.h"
 #include "RecorderWindow.h"
 #include "CameraView.h"
+#include "DashboardWindow.h"
 #include "state/VacCables.h"
 #include "state/ChannelClipboard.h"
 #include "state/Session.h"
 #include "state/Updater.h"
 #include "state/Install.h"
+#include "remote/RemoteControl.h"
 
 namespace hydra
 {
@@ -704,6 +706,51 @@ MainComponent::~MainComponent()
     cableWindow.reset();
     recorderWindow.reset();
     cameraWindow.reset();
+    dashWindow.reset();
+}
+
+/** Tools > Dashboards: the dashboards of Hydra Remote on this PC, in Hydra's own window (ui/DashboardWindow: a
+    WebView2 in a tool window; closed = gone, nothing of it runs). The web app comes from Hydra's own server: with
+    Remote off it is opened for 127.0.0.1 only (prefs.dashLocal). Without WebView2 (runtime missing, build without
+    the SDK) an app window of Edge instead. */
+void MainComponent::openDashboards()
+{
+    if (dashWindow != nullptr) { dashWindow->setVisible (true); dashWindow->toFront (true); return; }
+    if (ctx.session == nullptr) return;
+    auto& p = ctx.session->prefs;
+    if (! p.dashLocal)
+    {
+        p.dashLocal = true;
+        ctx.session->prefsVersion.fetch_add (1);
+        if (onPrefsChanged) onPrefsChanged();   // starts the server (and makes an access code if there is none)
+    }
+    auto* rc = RemoteControl::get();
+    if (rc == nullptr || ! rc->getServer().isRunning() || p.remoteCode.isEmpty())
+    {
+        showToast ("Dashboards: the web server could not start" + (rc != nullptr && rc->getServer().getLastError().isNotEmpty()
+                                                                     ? ": " + rc->getServer().getLastError() : juce::String()), 4.0);
+        return;
+    }
+    // The code goes in the fragment (never sent to the server; the page keeps it and removes it from the address).
+    // win=1: in Hydra's window (its title bar names it: the page leaves out its logo and fullscreen button).
+    const auto base = "http://127.0.0.1:" + juce::String (rc->getServer().getPort()) + "/?pc=1";
+    const auto code = "#k=" + remote::Server::normaliseCode (p.remoteCode);
+    const auto bounds = getScreenBounds();
+    const int w = juce::jlimit (900, 1600, bounds.getWidth()), h = juce::jlimit (640, 1000, bounds.getHeight());
+    if (auto view = makeDashboardView (base + "&win=1" + code))
+    {
+        auto& win = makeToolWindow (dashWindow, "Dashboards", view.release(), w, h, juce::DocumentWindow::allButtons);
+        win.setResizeLimits (640, 420, 8000, 4000);
+        win.onKey = nullptr;   // keys belong to the page (its own undo)
+        win.onClose = [this] { juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<MainComponent> (this)] { if (safe != nullptr) safe->dashWindow.reset(); }); };
+        dashWindow->toFront (true);
+        return;
+    }
+    const auto url = base + code;
+    const auto edge = remote::findEdge();
+    if (! (edge.existsAsFile() && edge.startAsProcess ("--app=\"" + url + "\" --window-size=" + juce::String (w) + "," + juce::String (h))))
+        juce::URL (url).launchInDefaultBrowser();
+    showToast ("Dashboards open in their own window", 2.5);
 }
 
 void MainComponent::openCameraWindow()
@@ -1277,7 +1324,10 @@ void MainComponent::restartAudioEngine()
     // Closing the master releases the graph and with it every stream; secondary drivers close when their last
     // stream goes and are opened again by the new graph.
     const auto cfg = ctx.engine.getMasterConfig();
+    // hydra.log: what Hydra saw before (did it notice the crackle the user restarts for?).
+    ctx.engine.logGlitchSnapshot ("audio engine restarted by hand (Tools)");
     asioRetryFailed();   // the user asks: also load drivers again that were not there
+    juce::SharedResourcePointer<midi::InputHub>()->reopenAll();   // and MIDI devices (drum modules, controllers)
     const auto err = ctx.engine.setMasterConfig (cfg);
     refreshAll();
     showToast (err.isEmpty() ? juce::String ("Audio engine restarted") : "Restart failed: " + err, 3.5);
@@ -1309,6 +1359,7 @@ void MainComponent::showToolsMenu()
     m.addItem ("DSP Load...", run (&MainComponent::openDspView));
     if (ctx.session != nullptr && ctx.session->prefs.cameraEnabled)
         m.addItem ("Phone camera...", run (&MainComponent::openCameraWindow));
+    m.addItem ("Dashboards...", run (&MainComponent::openDashboards));
     // Room Correction (its effect block), the Cable Manager (Settings > Virtual Cables) and the recorder
     // (top bar / inspector) open where they belong, not from here.
     m.addSeparator();

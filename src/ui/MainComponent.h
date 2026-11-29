@@ -203,6 +203,7 @@ public:
     void openSyncDelay();
     void openCableManager();
     void openCameraWindow();
+    void openDashboards();
     /** Room measurement window; outputSelect = a hardware output to preset as speaker and target (-1 = none). */
     void openRoomMeasurement (int outputSelect = -1);
     /** Device selection window of a channel (input source / bus output); one window, follows the last strip. */
@@ -337,7 +338,7 @@ private:
     uint32_t shownUpdate = ~0u;
     bool installWhenReady = false;   // "Update now": install as soon as the download is done
 
-    std::unique_ptr<ToolWindow> settingsWindow, midiWindow, eqWindow, latencyWindow, dspWindow, syncWindow, deviceWindow, corrWindow, panelWindow, cableWindow, recorderWindow, cameraWindow;
+    std::unique_ptr<ToolWindow> settingsWindow, midiWindow, eqWindow, latencyWindow, dspWindow, syncWindow, deviceWindow, corrWindow, panelWindow, cableWindow, recorderWindow, cameraWindow, dashWindow;
     int shownSelBus = -1;     // bus selected with SEL as shown by the input faders
     uint32_t shownLayout = 0; // engine channel layout the strips were built for
     float uiScale = 1.0f;

@@ -21,6 +21,12 @@ if (-not (Test-Path (Join-Path $root "external\onnxruntime\bin\onnxruntime.dll")
     catch { Write-Warning "ONNX Runtime konnte nicht geladen werden ($_): Stems wird ohne gebaut." }
 }
 
+# WebView2 SDK for Hydra's own dashboard window (not in git); without it the window falls back to Edge.
+if (-not (Test-Path (Join-Path $root "external\webview2\include\WebView2.h"))) {
+    try { & (Join-Path $root "toolsetch-webview2.ps1") }
+    catch { Write-Warning "WebView2 SDK konnte nicht geladen werden ($_): Dashboards oeffnen in Edge." }
+}
+
 # Copies finished artefacts to build\Complete or build\Fast.
 function Publish-Build([string]$Folder, [string[]]$Items) {
     $dest = Join-Path $root "build\$Folder"

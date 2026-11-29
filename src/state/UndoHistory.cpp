@@ -45,7 +45,10 @@ void UndoHistory::forget (const std::vector<Param*>& params)
     for (auto* stack : { &undoStack, &redoStack })
     {
         for (auto& step : *stack)
-            step.erase (std::remove_if (step.begin(), step.end(), [&] (const Change& c) { return drop[c.index]; }), step.end());
+        {
+            step.changes.erase (std::remove_if (step.changes.begin(), step.changes.end(), [&] (const Change& c) { return drop[c.index]; }), step.changes.end());
+            step.edit.reset();   // edits of chains: the removed channel's may be among them, and they know no parameters
+        }
         stack->erase (std::remove_if (stack->begin(), stack->end(), [] (const Step& s) { return s.empty(); }), stack->end());
     }
     resync();
@@ -85,7 +88,7 @@ void UndoHistory::commitPending()
     Step step;
     for (auto& [i, before] : pending)
         if (before != values[i])            // a value that went back to where it was is no change
-            step.push_back ({ i, before, values[i] });
+            step.changes.push_back ({ i, before, values[i] });
     pending.clear();
     if (step.empty()) return;
 
@@ -104,9 +107,33 @@ void UndoHistory::timerCallback()
         commitPending();
 }
 
+void UndoHistory::beginEdit()
+{
+    scan();
+    commitPending();
+}
+
+void UndoHistory::addEdit (Edit e)
+{
+    scan();
+    pending.clear();   // what the edit changed itself
+    Step step;
+    step.edit = std::make_shared<Edit> (std::move (e));
+    undoStack.push_back (std::move (step));
+    if (undoStack.size() > kMaxSteps) undoStack.erase (undoStack.begin());
+    redoStack.clear();
+}
+
 void UndoHistory::apply (const Step& step, bool useBefore)
 {
-    for (auto& c : step)
+    if (step.edit != nullptr)
+    {
+        if (auto& f = useBefore ? step.edit->undo : step.edit->redo) f();
+        scan();            // the values the edit set are its own, not a new step
+        pending.clear();
+        return;
+    }
+    for (auto& c : step.changes)
     {
         auto& p = *tracked[c.index];
         p.set (useBefore ? c.before : c.after);
@@ -143,14 +170,16 @@ juce::String UndoHistory::redo()
 
 juce::String UndoHistory::describe (const Step& step) const
 {
-    if (step.empty()) return {};
-    const auto& first = *tracked[step.front().index];
+    if (step.edit != nullptr) return step.edit->name;
+    const auto& changes = step.changes;
+    if (changes.empty()) return {};
+    const auto& first = *tracked[changes.front().index];
     // SEL switches two buttons at once; name the one that was turned on.
-    if (step.size() == 2)
-        for (auto& c : step)
+    if (changes.size() == 2)
+        for (auto& c : changes)
             if (tracked[c.index]->type == ParamType::Toggle && c.after >= 0.5f)
                 return tracked[c.index]->name;
-    if (step.size() == 1) return first.name;
-    return first.name + "  (+" + juce::String ((int) step.size() - 1) + " more)";
+    if (changes.size() == 1) return first.name;
+    return first.name + "  (+" + juce::String ((int) changes.size() - 1) + " more)";
 }
 } // namespace hydra

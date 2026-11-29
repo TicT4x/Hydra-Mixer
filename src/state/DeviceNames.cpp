@@ -319,8 +319,8 @@ std::vector<DeviceNamer::Want> DeviceNamer::resolve (bool enabled, bool cablesTo
     auto vacCable = [&] (const IoTarget& t, bool capture)
     {
         if (! isWindowsAudio (t)) return 0;
-        for (auto& e : vacEps) if (e.friendly == t.deviceName && e.capture == capture) return e.cable;
-        return 0;
+        auto* e = vac::findEndpoint (vacEps, t.deviceName, capture ? 1 : 0);
+        return e != nullptr ? e->cable : 0;
     };
 
     // Cables pair their two sides by name, so a renamed side is matched under its original name.
@@ -402,10 +402,30 @@ std::vector<DeviceNamer::Want> DeviceNamer::resolve (bool enabled, bool cablesTo
         if (enabled && isWindowsAudio (bus.output))
             add (otherSide (bus.output.deviceName, false), nameFor (bus.name, busLabel (b)));
     }
-    // Unused cables keep the name Hydra gave them (hidden in Windows anyway; no UAC prompt for nothing).
+    // Unused cables keep the name Hydra gave them (hidden in Windows anyway; no UAC prompt for nothing), unless a
+    // used cable has (or gets) that name on the same side: two endpoints with one name cannot be told apart (on 29.11.
+    // "Hydra In 7 - Spotify" was on cables 1 and 4, Spotify played into one, In 7 recorded the other). Such a cable
+    // gets its original name back ("Line 4"), or the default one if Hydra did not name it.
     if (cablesToo)
+    {
+        auto wanted = [&] (const juce::String& id) { return std::any_of (wants.begin(), wants.end(), [&] (const Want& w) { return w.id == id; }); };
+        auto descOf = [] (const juce::String& friendly) { return friendly.upToLastOccurrenceOf (" (", false, false).trim(); };
         for (auto& e : vacEps)
-            if (std::none_of (wants.begin(), wants.end(), [&] (const Want& w) { return w.id == e.id; })) keep.push_back (e.id);
+        {
+            if (wanted (e.id)) continue;
+            const auto desc = descOf (e.friendly);
+            bool clash = false;
+            for (auto& o : vacEps)
+            {
+                if (o.cable == e.cable || o.capture != e.capture || ! wanted (o.id)) continue;
+                const auto it = std::find_if (wants.begin(), wants.end(), [&] (const Want& w) { return w.id == o.id; });
+                clash = clash || descOf (o.friendly) == desc || it->name == desc;
+            }
+            if (! clash) { keep.push_back (e.id); continue; }
+            const bool hydraNamed = std::any_of (renames.begin(), renames.end(), [&] (const DeviceRename& r) { return r.id == e.id; });
+            if (! hydraNamed) wants.push_back ({ e.id, descOf (vac::defaultEndpointName (e.cable)) });   // else: restored below
+        }
+    }
     return wants;
 }
 
@@ -553,6 +573,14 @@ void DeviceNamer::finish (Job& job)
     juce::StringArray failed;
     struct Moved { juce::String from, to; bool capture; };
     std::vector<Moved> moved;   // old friendly name -> new, per side (both sides of a cable may share a name)
+    // A name another endpoint (same side) still carries is not followed: the channel means that one (a cable that
+    // shared its name with a used one and got its own name back, see resolve).
+    const auto vacNow = vac::endpoints();
+    std::vector<Endpoint> lists[2] = { listEndpoints (eRender), listEndpoints (eCapture) };
+    auto stillNamed = [&] (const juce::String& friendly, bool capture)
+    {
+        return vac::findEndpoint (vacNow, friendly, capture ? 1 : 0) != nullptr || byFriendly (lists[capture ? 1 : 0], friendly) != nullptr;
+    };
 
     for (auto& it : job.items)
     {
@@ -563,7 +591,8 @@ void DeviceNamer::finish (Job& job)
         else if (it.restore)            { if (r != renames.end()) renames.erase (r); }
         else if (r != renames.end()) r->applied = it.desc;
         else                         renames.push_back ({ it.id, it.original, it.desc });
-        if (it.newFriendly != it.oldFriendly) moved.push_back ({ it.oldFriendly, it.newFriendly, it.capture });
+        if (it.newFriendly != it.oldFriendly && ! stillNamed (it.oldFriendly, it.capture))
+            moved.push_back ({ it.oldFriendly, it.newFriendly, it.capture });
         logLine ("device name: \"" + it.oldFriendly + "\" -> \"" + it.newFriendly + "\"");
     }
 

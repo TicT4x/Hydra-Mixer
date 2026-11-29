@@ -9,12 +9,15 @@
 #include "core/VoiceFx.h"
 #include "core/MatchEq.h"
 #include "core/SidechainEq.h"
+#include "core/Reverb.h"
+#include "core/DeEsser.h"
 #include "IoStreams.h"
 #include "Stems.h"
 #include "Transpose.h"
 #include "PluginChain.h"
 #include "Recorder.h"
 #include "RoomMeasure.h"
+#include "midi/MidiInputHub.h"
 
 #include <map>
 
@@ -70,7 +73,7 @@ struct SpectrumTap
     never reset: the view takes differences between two readings. Single writer (audio thread). */
 struct DspTimes
 {
-    enum Stage { denoiser, eq, gate, comp, plugins, limiter, utility, transpose, stems, correction, voice, saturation, other, numStages };
+    enum Stage { denoiser, eq, gate, comp, plugins, limiter, utility, transpose, stems, correction, voice, saturation, reverb, deesser, other, numStages };
     std::array<std::atomic<uint64_t>, numStages> ticks {};
     void add (Stage s, int64_t t) noexcept
     {
@@ -94,7 +97,13 @@ struct GateFx
 struct CompFx
 {
     Param *on {}, *input {}, *thr {}, *ratio {}, *knee {}, *attack {}, *release {}, *makeup {}, *autoGain {};
+    /** Since 26.11.: detector (Clean / Opto), valve colour (since 27.11. Off / Warm / Focus / Body / Edge at a fixed
+        amount; before, five tube types and a drive), parallel mix, sidechain high pass. The defaults are the
+        compressor as before (same loop, bit-exact). */
+    Param *character {}, *valve {}, *color {}, *mix {}, *scOn {}, *scFreq {};   // color: how much valve colour (0..200 %)
     dsp::Compressor dsp;
+    /** The window's waveform (27.11., like the de-esser's): written only while views > 0. */
+    std::unique_ptr<dsp::CompScope> scope = std::make_unique<dsp::CompScope>();
     std::atomic<float> gr { 0 };   // gain reduction shown in the UI
     /** Level entering the compressor (block peak, linear, before its input gain), for the live point on the curve.
         Measured only while views > 0 (the settings window is open). */
@@ -148,12 +157,28 @@ struct UtilityFx
     }
 };
 
-/** Saturation (core/VoiceFx.h): soft harmonic saturation, level-matched. */
+/** Saturation (core/VoiceFx.h): harmonic saturation, level-matched. CLEAN / TAPE / TUBE (mode), tape speed. */
 struct SaturationFx
 {
-    Param *on {}, *drive {}, *warmth {}, *mix {}, *output {};
+    Param *on {}, *drive {}, *warmth {}, *mix {}, *output {}, *mode {}, *speed {};
     dsp::Saturator dsp;
-    dsp::SaturatorSettings settings() const noexcept { return { drive->get(), warmth->get() * 0.01f, mix->get() * 0.01f, output->get() }; }
+    bool wasOn = false;   // audio thread: ON / OFF glide over one block instead of a hard switch
+    /** The window's live data: made when the first window opens (UI thread), then kept (the audio thread only
+        reads the pointer). */
+    std::atomic<dsp::SaturatorScope*> scope { nullptr };
+    std::unique_ptr<dsp::SaturatorScope> scopeOwner;
+    dsp::SaturatorScope& openScope()
+    {
+        if (! scopeOwner) { scopeOwner = std::make_unique<dsp::SaturatorScope>(); scope.store (scopeOwner.get(), std::memory_order_release); }
+        return *scopeOwner;
+    }
+    dsp::SaturatorSettings settings() const noexcept
+    {
+        dsp::SaturatorSettings s { drive->get(), warmth->get() * 0.01f, mix->get() * 0.01f, output->get() };
+        s.mode = juce::roundToInt (mode->get());
+        s.speed = juce::roundToInt (speed->get());
+        return s;
+    }
 };
 
 /** Sidechain EQ (core/SidechainEq.h): the key channel (source, an input or a bus, after its effects) turns this
@@ -191,6 +216,58 @@ struct SidechainFx
     }
 };
 
+/** Reverb (core/Reverb.h): diffuser + feedback delay network, four spaces, an insert with MIX. Its delay lines
+    (~1.2 MB at 48 kHz) are only created when the effect is added (Engine::prepareReverb, message thread) and kept
+    afterwards, like Transpose. */
+struct ReverbFx
+{
+    Param *on {}, *space {}, *decay {}, *tone {}, *mix {}, *preDelay {}, *size {}, *motion {}, *lowCut {}, *highCut {}, *width {};
+    std::unique_ptr<dsp::Reverb> dsp;               // message thread
+    std::atomic<dsp::Reverb*> live { nullptr };     // what the audio thread reads
+    dsp::ReverbSettings settings() const noexcept
+    {
+        dsp::ReverbSettings s;
+        s.space = juce::roundToInt (space->get());
+        s.decayS = decay->get();
+        s.tone = tone->get() * 0.01f;
+        s.mix = mix->get() * 0.01f;
+        s.preDelayMs = preDelay->get();
+        s.size = size->get() * 0.01f;
+        s.motion = motion->get() * 0.01f;
+        s.lowCutHz = lowCut->get();
+        s.highCutHz = highCut->get();
+        s.width = width->get() * 0.01f;
+        return s;
+    }
+};
+
+/** De-Esser (core/DeEsser.h, 27.11.): like Pro-DS, only what is needed. THRESHOLD / RANGE in the block, the rest
+    (mode, split / wide, band, lookahead, link, audition, scrolling waveform) in the window. */
+struct DeEsserFx
+{
+    Param *on {}, *thr {}, *range {}, *mode {}, *split {}, *lo {}, *hi {}, *look {}, *link {}, *audition {};
+    dsp::DeEsser dsp;
+    std::unique_ptr<dsp::DeEsserScope> scope = std::make_unique<dsp::DeEsserScope>();   // the window's waveform (written only while it is open)
+    std::atomic<float> gr { 0 };       // reduction now (dB), for the meters
+    std::atomic<float> level { -120 }; // sibilance band level (peak dBFS)
+    bool wasOn = false;                // audio thread: switched on -> starts from silence (no old lookahead audio)
+    /** Lookahead choices (ms): Off, 1, 2, 3. */
+    static constexpr float lookaheadMs (int choice) noexcept { return choice <= 0 ? 0.0f : (float) juce::jmin (choice, 3); }
+    dsp::DeEsserSettings settings() const noexcept
+    {
+        dsp::DeEsserSettings s;
+        s.thresholdDb = thr->get();
+        s.rangeDb = range->get();
+        s.mode = juce::roundToInt (mode->get());
+        s.split = juce::roundToInt (split->get()) == 0;
+        s.lowHz = lo->get(); s.highHz = hi->get();
+        s.lookaheadMs = lookaheadMs (juce::roundToInt (look->get()));
+        s.link = link->isOn();
+        s.audition = audition->isOn();
+        return s;
+    }
+};
+
 /** Studio Voice (core/VoiceFx.h): one knob (amount) and a profile run a whole vocal chain; Engine::convertVoice
     replaces it with the real blocks (EQ, Gate, Compressor(s), Saturation, Limiter) at their current settings.
     Once per channel. "Learn my mic" (Engine::startVoiceLearn): ~8 s of speech are analysed (match::Analyzer), the
@@ -200,6 +277,8 @@ struct VoiceFx
 {
     Param *on {}, *amount {}, *profile {};
     Param *learned {};                               // mic holds a learned spectrum
+    Param *pitch {};                                 // low end of the voice's pitch while learning (10th percentile, Hz;
+                                                     // 0 = learned before 26.11.)
     std::array<Param*, match::kBands> mic {};        // the voice through this microphone (normalised dB)
     dsp::StudioVoice dsp;
     int profileIndex() const noexcept { return juce::roundToInt (profile->get()); }
@@ -232,8 +311,9 @@ struct StemsFx
         guitar) the guitar follows the rest, which contains it. Any thread. */
     void gains (float* out) const noexcept;
     /** Levels of the stems (before their gains, peak since the last take) for two readers: the window (0) and the
-        block's knobs (1). Measured only while meterUsers > 0 (one atomic read per block otherwise). */
-    enum Reader { window = 0, block = 1, numReaders };
+        block's knobs (1) and Hydra Remote (2, a dashboard's stems widget). Measured only while meterUsers > 0
+        (one atomic read per block otherwise). */
+    enum Reader { window = 0, block = 1, remote = 2, numReaders };
     std::atomic<int> meterUsers { 0 };
     std::array<std::atomic<float>, numReaders * stems::numStems> peaks {};
     float takePeak (int stem, Reader r = window) noexcept
@@ -294,6 +374,8 @@ struct ChannelFx
     std::array<VoiceFx, kFxInstances> voices;           // Studio Voice
     std::array<SaturationFx, kFxInstances> saturations;
     std::array<SidechainFx, kScInstances> sidechains;
+    std::array<ReverbFx, kFxInstances> reverbs;
+    std::array<DeEsserFx, kFxInstances> deessers;
     /** Key for Sidechain EQs on other channels: this channel's signal after its chain (mono), written by the audio
         thread while scUsers > 0 (Engine timer counts them; they also keep this channel's effects running). The
         stamp says in which engine chunk it was written: a target that is processed earlier in the chunk uses the
@@ -336,6 +418,8 @@ struct ChannelFx
     std::atomic<int> transposeLatency { 0 };
     /** True while nothing of this channel can be heard and its effects are skipped (Engine::processStrip / processBus). */
     std::atomic<bool> fxIdle { false };
+    /** True while fxIdle because the channel's device is not connected (input: its source; bus: its output). */
+    std::atomic<bool> fxOffline { false };
 };
 
 //==============================================================================
@@ -378,6 +462,15 @@ struct InputStrip : ChannelFx
     std::array<float, kMaxBuses> lastRoute {};   // last applied send gain per bus (0 = not routed)
     std::vector<float> l, r;
     std::vector<float> recL, recR;   // what the recorder records of this input in this block (while it is armed)
+
+    /** Source Kind::Midi (an instrument channel): notes from a MIDI device for the instrument plugin in the chain.
+        midiDevice = device the queue listens to (message thread, Engine::updateMidiSources). */
+    midi::NoteQueue midiQueue;
+    juce::String midiDevice;
+    double midiLastMs = 0.0;   // audio thread: time of the previous block (spreads the notes over the block)
+    /** midiDevice is open (message thread writes it 10x per second, Engine::timerCallback). Off: the instrument
+        channel's effects and plugins are skipped like a channel whose audio device is not connected. */
+    std::atomic<bool> midiOnline { true };
 };
 
 struct Bus : ChannelFx
@@ -566,6 +659,18 @@ public:
         of the device or Tools > Restart Audio Engine reconnects. Message thread. */
     bool autoReconnect = true;
 
+    /** Glitch guard (wish of the user 26.11.: crackle that does not stop until the engine is restarted).
+        Every second the engine notes whether Hydra saw a glitch: a block that was not ready in time (overload,
+        also when Windows / a driver held the thread up), an overload reported by the ASIO driver, or a dropout
+        on any stream. Glitches in at least kGlitchSeconds of the last kGlitchWindow seconds count as lasting
+        trouble: hydra.log gets a line (at most once a minute), and with this on the engine restarts itself like
+        Tools > Restart Audio Engine (at most once a minute, three times in 15 min). Off by default. Message thread. */
+    bool autoRestartOnGlitch = false;
+    static constexpr int kGlitchWindow = 10, kGlitchSeconds = 6;
+    /** hydra.log: what the glitch guard saw in the last minute, e.g. before a manual restart (tells whether
+        Hydra could see the crackle at all). Message thread. */
+    void logGlitchSnapshot (const juce::String& why);
+
     //--------------------------------------------------------------------------
     // DSP profiling (DSP view): per channel / stage (DspTimes), per plugin (PluginSlot::dspTicks), per
     // asynchronous stream (AsyncStream::dspTicks) and these engine-wide counters, all in high-resolution ticks.
@@ -597,6 +702,10 @@ public:
     };
     static constexpr double kDropoutWindowSeconds = 120.0;   // older dropouts are no longer shown
     StreamHealth getStreamHealth (const IoTarget& t, bool input) const;
+    /** MIDI input devices instrument channels can be played from (Kind::Midi sources). */
+    static juce::StringArray midiInputNames();
+    /** Input i is an instrument channel: MIDI source, or an instrument plugin in its chain. */
+    bool isInstrumentChannel (int i) const noexcept;
 
     /** Where the device-side latency of a strip's source / a bus's output comes from. Message thread. */
     struct IoLatency
@@ -717,6 +826,8 @@ public:
     void prepareStems (ChannelFx&);
     /** Creates the pitch shifter of an input's Transpose effect (message thread, once). */
     void prepareTranspose (ChannelFx&);
+    /** Creates the delay lines of a Reverb instance (message thread, once). */
+    void prepareReverb (ReverbFx&);
     void releaseStems (ChannelFx&);
 
     //--------------------------------------------------------------------------
@@ -797,8 +908,10 @@ private:
         std::vector<std::shared_ptr<AsyncOutput>> outs;
         // ch / chR: left / right channel. For asynchronous streams they index the stream's channels
         // (chR = -1: the stream has no right channel).
-        struct In  { IoTarget::Kind kind = IoTarget::Kind::None; int ch = 0, chR = 1; bool mono = false; AsyncInput* s = nullptr; };
-        struct Out { IoTarget::Kind kind = IoTarget::Kind::None; int ch = 0, chR = 1; bool mono = false; AsyncOutput* s = nullptr; };
+        // stream: the channel's source / output is an asynchronous stream (device, loopback, app, Hydra Link); while
+        // s is missing or failed (or, for inputs, idle) the channel's device counts as not connected.
+        struct In  { IoTarget::Kind kind = IoTarget::Kind::None; int ch = 0, chR = 1; bool mono = false, stream = false; AsyncInput* s = nullptr; };
+        struct Out { IoTarget::Kind kind = IoTarget::Kind::None; int ch = 0, chR = 1; bool mono = false, stream = false; AsyncOutput* s = nullptr; };
         std::array<In, kMaxInputs> in;
         std::array<Out, kMaxBuses> out;
     };
@@ -824,10 +937,22 @@ private:
     /** Audio thread: a channel's effect chain in place (stereo: the denoiser treats both sides apart). */
     void runFxChain (ChannelFx&, float* l, float* r, int n, bool timed, bool stereo) noexcept;
     /** Audio thread: the chain is skipped (channel not heard). */
-    void pauseFx (ChannelFx&) noexcept;
+    /** keepGates: the gates keep running (pausedMeter), so their gain display stays live. */
+    void pauseFx (ChannelFx&, bool keepGates = false) noexcept;
+    /** Meter of a channel whose effects are paused: MONO, the fader (gL/gR) before (post) or after, and only the
+        gates of the chain, so it shows what it would show if heard (a gated mic stays quiet when muted).
+        Processes l/r in place (the caller silences them afterwards). */
+    void pausedMeter (ChannelFx&, Meter&, float* l, float* r, int n, bool mono, bool post, float gL, float gR) noexcept;
     bool fxWatched (const ChannelFx&) const noexcept;
+    /** instrument: the chain makes the sound (MIDI source or an instrument plugin): Gain and MONO act after the
+        chain, the chain always runs before the fader (PRE). */
     void processStrip (InputStrip& s, const float* srcL, const float* srcR, int n, bool anySolo, bool monoSource, bool timed,
-                       const std::array<bool, kMaxBuses>& busOpen) noexcept;
+                       const std::array<bool, kMaxBuses>& busOpen, bool instrument = false) noexcept;
+    /** Audio thread: the waiting MIDI of an instrument channel into its chain (play = false: dropped). */
+    void feedMidi (InputStrip& s, int n, bool play) noexcept;
+    /** Message thread: each MIDI-source input listens to its device (midi::InputHub). */
+    void updateMidiSources();
+    juce::SharedResourcePointer<midi::InputHub> midiHub;
     void processBus (Bus& b, int n, bool timed, bool used) noexcept;
     /** One recorder track through its strip, in place on t.l / t.r (playback and export). */
     void processRecTrack (RecTrack& t, int n, bool anySolo, bool timed) noexcept;
@@ -836,6 +961,30 @@ private:
     void resetTrackFx (RecTrack&) noexcept;
     std::atomic<bool> tracksBusy { false };   // the audio thread is processing the recorder tracks
     void updateDropoutLogs();
+    void updateGlitchGuard();
+    // Glitch guard (see autoRestartOnGlitch): one entry per second, the newest at glitchPos. Message thread.
+    struct GlitchSecond
+    {
+        uint64_t overloads = 0, heldUp = 0, late = 0;
+        int xruns = 0, drops = 0, worstDrops = 0;
+        juce::String worst;   // the stream with the most dropouts in this second
+        bool bad() const noexcept { return overloads > 0 || xruns > 0 || drops > 0; }
+    };
+    std::array<GlitchSecond, 60> glitchHistory {};
+    int glitchPos = 0, glitchTicks = 0, glitchFilled = 0;
+    GlitchSecond glitchCur;
+    uint64_t glitchSeenOver = 0, glitchSeenHeld = 0, glitchSeenLate = 0;
+    int glitchSeenXruns = 0;
+    uint32_t glitchStarts = 0;                           // history starts over when the master (re)starts
+    std::atomic<uint32_t> masterStarts { 0 };            // audioDeviceAboutToStart calls
+    double glitchQuietUntilMs = 0.0, glitchLoggedMs = -1.0e9;
+    std::vector<double> glitchRestarts;                  // times of automatic restarts (last 15 min)
+    void resetGlitchHistory (double quietMs);
+    juce::String describeGlitches (int seconds) const;
+    // Audio thread: callbacks that came more than two block periods after the previous one (diagnostics only:
+    // some USB drivers call back in bursts all the time without a glitch).
+    std::atomic<uint64_t> lateCallbacks { 0 };
+    juce::int64 lastCallbackTicks = 0;
     void updateOverloadLog();
     void updateSyncDelays();
     void renderMeasurement (Bus& b, MeasureRun& run, int start, int count, int n) noexcept;   // audio thread

@@ -97,6 +97,18 @@ struct Endpoint
 /** All VAC endpoints Windows knows, active and disabled. */
 std::vector<Endpoint> endpoints();
 
+/** The endpoint a channel means by its friendly name. side: 0 playback, 1 recording, -1 either. Two cables can
+    carry the same name for a moment (Hydra renames asynchronously, an unused cable keeps its last name): then the
+    lowest cable number counts, everywhere (streams, naming, hiding), so all parts agree on one cable. */
+inline const Endpoint* findEndpoint (const std::vector<Endpoint>& eps, const juce::String& friendly, int side = -1)
+{
+    const Endpoint* best = nullptr;
+    for (auto& e : eps)
+        if (e.friendly == friendly && (side < 0 || e.capture == (side == 1)) && (best == nullptr || e.cable < best->cable))
+            best = &e;
+    return best;
+}
+
 /** Shows / hides an endpoint in Windows (the "Disable" of the sound settings: apps no longer list it). The
     cable keeps working over Kernel Streaming. Needs COM; no administrator rights. */
 bool setEndpointVisible (const juce::String& endpointId, bool visible);

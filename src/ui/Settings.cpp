@@ -172,7 +172,12 @@ public:
         bindPref (ctx, expertModes, &Session::AppPrefs::expertDeviceModes, "Show all Windows audio modes in the device selection (expert)",
                   "Off: Windows devices are offered in one mode only, Low Latency (shared), which suits almost everything. "
                   "On: also Exclusive (lowest latency, blocks the device for other apps) and Shared (compatibility).");
-        for (auto* b : std::initializer_list<juce::Component*> { &reconnect, &expertModes, &monOn, &monBus, &monBusL }) addAndMakeVisible (b);
+        bindPref (ctx, glitchRestart, &Session::AppPrefs::autoRestartOnGlitch, "Restart the audio engine automatically when the sound keeps crackling",
+                  "Hydra watches for glitches: blocks that were not ready in time, overloads the ASIO driver reports, and dropouts "
+                  "on any device. When they keep coming (6 of 10 seconds), it restarts the audio engine like Tools > Restart "
+                  "Audio Engine: a short gap in the sound. At most once a minute and three times in 15 minutes. "
+                  "Crackle that happens inside a driver without Hydra noticing cannot be caught; hydra.log tells what Hydra saw.");
+        for (auto* b : std::initializer_list<juce::Component*> { &reconnect, &glitchRestart, &expertModes, &monOn, &monBus, &monBusL }) addAndMakeVisible (b);
         styleLabel (monBusL);
 
         for (auto* t : ctx.engine.getDeviceTypes())
@@ -207,6 +212,7 @@ public:
         status.setBounds (r.removeFromTop (44).withWidth (juce::jmin (kMaxWidth + 100, r.getWidth())));
         section (r, devicesH);
         option (r, reconnect);
+        option (r, glitchRestart);
         option (r, expertModes);
         section (r, monH);
         auto row = r.removeFromTop (28);
@@ -304,7 +310,7 @@ private:
     juce::TextButton apply { "Apply / Restart" }, panel { "ASIO Control Panel" };
     juce::Label status;
     Heading masterH, statusH, devicesH, monH;
-    juce::ToggleButton reconnect, expertModes;
+    juce::ToggleButton reconnect, glitchRestart, expertModes;
     juce::Label monBusL { {}, "Monitor output" };
     Switch monOn;
     ChoiceSegments monBus;
@@ -1417,7 +1423,37 @@ public:
                     "Every phone needs this code once (the QR code contains it). \"New code\" disconnects all phones; each "
                     "has to enter the new one.\n\nThe connection is not encrypted (local network only): use it at home or "
                     "in the studio, not in public Wi-Fi.");
+        addHeading (spotifyH, "Spotify",
+                    "Dashboards can search Spotify, browse your playlists, liked songs and albums, start playback and add to the "
+                    "queue (widget \"Spotify\"). Starting playback needs Spotify Premium.\n\n"
+                    "Spotify only lets apps of single developers be used by a few accounts, so you register your own (free, ~5 min):\n"
+                    "1. \"Create app\" on developer.spotify.com (log in with your Spotify account).\n"
+                    "2. Name and description: anything. Redirect URI: http://127.0.0.1:6982/callback. Tick \"Web API\".\n"
+                    "3. Copy the app's Client ID into the field here and press \"Log in\".\n"
+                    "Other people (up to 5) can use it after you added their Spotify e-mail under \"User Management\" of the app.\n\n"
+                    "Hydra keeps the login for your Windows user only; phones and tablets never see it.");
         addHeading (clientsH, "Connected");
+        for (auto* l : { &spClientL, &spStatus }) { addAndMakeVisible (l); styleLabel (*l, l == &spClientL); }
+        addAndMakeVisible (spClient);
+        spClient.setFont (theme::mono (13.0f));
+        spClient.setTextToShowWhenEmpty ("Client ID of your Spotify app", theme::textDim);
+        spClient.setInputRestrictions (64, "0123456789abcdefABCDEF");
+        auto commitClient = [this] { if (auto* rc = RemoteControl::get()) rc->getSpotify().setClientId (spClient.getText()); refresh(); };
+        spClient.onReturnKey = commitClient;
+        spClient.onFocusLost = commitClient;
+        addAndMakeVisible (spLogin);
+        spLogin.onClick = [this, commitClient]
+        {
+            auto* rc = RemoteControl::get();
+            if (rc == nullptr) return;
+            commitClient();
+            auto& sp = rc->getSpotify();
+            if (sp.getStatus().loggedIn) sp.logout(); else sp.login();
+            refresh();
+        };
+        addAndMakeVisible (spSite);
+        spSite.onClick = [] { juce::URL ("https://developer.spotify.com/dashboard").launchInDefaultBrowser(); };
+        if (auto* rc = RemoteControl::get()) spClient.setText (rc->getSpotify().getStatus().clientId, false);
 
         addAndMakeVisible (enabled);
         enabled.setButtonText ("Control Hydra from phones and tablets");
@@ -1479,6 +1515,15 @@ public:
         codeL.setBounds (line.removeFromLeft (kLabelWidth));
         codeText.setBounds (line.removeFromLeft (170));
         newCode.setBounds (line.removeFromLeft (110).reduced (0, 4));
+        section (r, spotifyH);
+        line = r.removeFromTop (kLine + 6);
+        spClientL.setBounds (line.removeFromLeft (kLabelWidth));
+        spClient.setBounds (line.removeFromLeft (300).reduced (0, 4));
+        line.removeFromLeft (8);
+        spLogin.setBounds (line.removeFromLeft (90).reduced (0, 4));
+        line.removeFromLeft (8);
+        spSite.setBounds (line.removeFromLeft (170).reduced (0, 4));
+        spStatus.setBounds (r.removeFromTop (22).withTrimmedLeft (kLabelWidth).withWidth (juce::jmin (kMaxWidth, r.getWidth() - kLabelWidth)));
         section (r, clientsH);
         clients.setBounds (r.withWidth (juce::jmin (kMaxWidth, r.getWidth())));
     }
@@ -1504,7 +1549,8 @@ private:
         auto* rc = RemoteControl::get();
         const bool on = rc != nullptr && rc->getServer().isRunning();
         juce::String s;
-        if (! prefs().remoteEnabled) s = "Off: no port is open.";
+        if (! prefs().remoteEnabled) s = prefs().dashLocal && on ? "Off for phones and tablets (open on this PC only, for Tools > Dashboards)."
+                                                                 : "Off: no port is open.";
         else if (! on)               s = "Not running: " + (rc != nullptr ? rc->getServer().getLastError() : juce::String());
         else                         s = "On. Scan the code with the phone's camera, or open this address in its browser:";
         status.setText (s, juce::dontSendNotification);
@@ -1534,10 +1580,26 @@ private:
             }
         }
         if (t != clients.getText()) clients.setText (t, false);
+
+        if (rc != nullptr)
+        {
+            const auto sp = rc->getSpotify().getStatus();
+            juce::String st = sp.loggingIn ? "Waiting for the login in the browser..."
+                            : sp.loggedIn ? "Logged in" + (sp.user.isNotEmpty() ? " as " + sp.user : juce::String()) + "."
+                            : sp.clientId.isEmpty() ? "Not set up." : "Not logged in.";
+            if (sp.error.isNotEmpty() && ! sp.loggingIn) st = sp.error;
+            spStatus.setText (st, juce::dontSendNotification);
+            spStatus.setColour (juce::Label::textColourId, sp.error.isNotEmpty() && ! sp.loggingIn ? theme::mute : theme::text);
+            spLogin.setButtonText (sp.loggedIn ? "Log out" : "Log in");
+            spLogin.setEnabled (! sp.loggingIn && (sp.loggedIn || spClient.getText().trim().isNotEmpty()));
+        }
     }
 
     UiContext& ctx;
-    Heading remoteH, codeH, clientsH;
+    Heading remoteH, codeH, clientsH, spotifyH;
+    juce::Label spClientL { {}, "Client ID" }, spStatus;
+    juce::TextEditor spClient;
+    juce::TextButton spLogin { "Log in" }, spSite { "developer.spotify.com" };
     juce::ToggleButton enabled;
     juce::Label status, links, codeText, portL { {}, "Port" }, codeL { {}, "Code" };
     juce::TextButton newCode { "New code" };

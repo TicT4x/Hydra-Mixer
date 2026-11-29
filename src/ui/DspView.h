@@ -25,7 +25,7 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
-    enum Column { denoiser, voice, eq, gate, comp, saturation, utility, transpose, stems, correction, plugins, limiter, rest, numColumns };
+    enum Column { denoiser, voice, eq, gate, comp, deesser, saturation, reverb, utility, transpose, stems, correction, plugins, limiter, rest, numColumns };
 
     struct Row
     {

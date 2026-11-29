@@ -305,10 +305,9 @@ struct VacCore
     bool open (const IoTarget& t, bool capture, double engineRate, juce::String& error, bool& direct)
     {
         if (! directEnabled.load()) { error = "direct streaming is off"; return false; }
-        const vac::Endpoint* ep = nullptr;
         const auto eps = vac::endpoints();
-        for (auto& e : eps) if (e.friendly == t.deviceName && e.capture == capture && e.filterPath.isNotEmpty()) ep = &e;
-        if (ep == nullptr) { error = "not a Virtual Audio Cable endpoint"; return false; }
+        const vac::Endpoint* ep = vac::findEndpoint (eps, t.deviceName, capture ? 1 : 0);
+        if (ep == nullptr || ep->filterPath.isEmpty()) { error = "not a Virtual Audio Cable endpoint"; return false; }
         cable = ep->cable;
 
         // The cable's timing period is the granularity it moves audio in.

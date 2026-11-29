@@ -142,6 +142,7 @@ bool Session::save (const juce::File& f) const
     app->setAttribute ("vacAutoName", prefs.vacAutoName);
     app->setAttribute ("renameNoPrompt", prefs.renameNoPrompt);
     app->setAttribute ("autoReconnect", prefs.autoReconnect);
+    app->setAttribute ("autoRestartOnGlitch", prefs.autoRestartOnGlitch);
     app->setAttribute ("expertDeviceModes", prefs.expertDeviceModes);
     app->setAttribute ("pickerShowAll", prefs.pickerShowAll);
     app->setAttribute ("eqShowInput", prefs.eqShowInput);
@@ -163,6 +164,7 @@ bool Session::save (const juce::File& f) const
     if (prefs.cameraEnabled) app->setAttribute ("cameraEnabled", true);
     if (prefs.cameraPhone.isNotEmpty()) app->setAttribute ("cameraPhone", prefs.cameraPhone);
     app->setAttribute ("remoteEnabled", prefs.remoteEnabled);
+    if (prefs.dashLocal) app->setAttribute ("dashLocal", true);
     if (prefs.remotePort != remote::kDefaultPort) app->setAttribute ("remotePort", prefs.remotePort);
     if (prefs.remoteCode.isNotEmpty()) app->setAttribute ("remoteKey", protectedRemoteCode (prefs.remoteCode));
     app->setAttribute ("updateCheck", prefs.updateCheck);
@@ -258,6 +260,7 @@ bool Session::load (const juce::File& f)
         prefs.vacAutoName = app->getBoolAttribute ("vacAutoName", true);
         prefs.renameNoPrompt = app->getBoolAttribute ("renameNoPrompt", true);
         prefs.autoReconnect = app->getBoolAttribute ("autoReconnect", true);
+        prefs.autoRestartOnGlitch = app->getBoolAttribute ("autoRestartOnGlitch", false);
         prefs.expertDeviceModes = app->getBoolAttribute ("expertDeviceModes", false);
         prefs.pickerShowAll = app->getBoolAttribute ("pickerShowAll", false);
         prefs.eqShowInput = app->getBoolAttribute ("eqShowInput", false);
@@ -282,6 +285,7 @@ bool Session::load (const juce::File& f)
         prefs.cameraEnabled = app->getBoolAttribute ("cameraEnabled", false);
         prefs.cameraPhone = app->getStringAttribute ("cameraPhone");
         prefs.remoteEnabled = app->getBoolAttribute ("remoteEnabled", false);
+        prefs.dashLocal = app->getBoolAttribute ("dashLocal", false);
         prefs.remotePort = juce::jlimit (1, 65535, app->getIntAttribute ("remotePort", remote::kDefaultPort));
         // Encrypted for this Windows user: on another PC / account it is empty and a new code is made.
         prefs.remoteCode = net::unprotectForUser (app->getStringAttribute ("remoteKey"));

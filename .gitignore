@@ -13,6 +13,7 @@ Voicemeeter*Setup*.zip
 
 # ONNX Runtime + DirectML binaries for the Stems effect (tools/fetch-onnxruntime.ps1 fetches them).
 external/onnxruntime/
+external/webview2/
 
 # Virtual Audio Cable full version (installer from the vendor, reference only).
 # license.txt: no redistribution without a license, so it must never land in the repo.
@@ -29,3 +30,6 @@ external/vac_4_71_0_14964_gnr/
 /docs/
 /CLAUDE.md
 /.claude/
+
+# Private data of this PC (e.g. the drum dashboard), never part of a release.
+/local/

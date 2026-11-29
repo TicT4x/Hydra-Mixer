@@ -71,6 +71,12 @@ dsp::CompSettings CompFx::settings() const
     c.releaseMs = release->get();
     c.makeupDb = makeup->get();
     c.autoMakeup = autoGain->isOn();
+    c.character = juce::roundToInt (character->get());
+    c.valve = juce::roundToInt (valve->get());
+    c.colorPct = color->get();
+    c.mixPct = mix->get();
+    c.sidechainHp = scOn->isOn();
+    c.sidechainHz = scFreq->get();
     return c;
 }
 
@@ -217,6 +223,8 @@ void Engine::calibrateCycles()
 Engine::~Engine()
 {
     stopTimer();
+    for (auto& s : inputs)
+        if (s.midiDevice.isNotEmpty()) { midiHub->removeListener (s.midiDevice, &s.midiQueue); s.midiDevice.clear(); }
     closeMaster();
     opener.reset();   // finishes closing what it was given (it uses the device types)
     for (auto& s : inputs) { s.plugins.clear(); releaseStems (s); }
@@ -258,6 +266,14 @@ static void createCompParams (ParamRegistry& params, CompFx& c, const juce::Stri
     c.release  = &params.add (idPrefix + "release", namePrefix + "Release", ParamType::Continuous, logRange (5.0f, 3000.0f), 150.0f, " ms");
     c.makeup   = &params.add (idPrefix + "makeup", namePrefix + "Makeup", ParamType::Continuous, linRange (-12, 24, 0.1f), 0.0f, " dB");
     c.autoGain = &params.addToggle (idPrefix + "auto", namePrefix + "Auto Makeup");
+    c.character = &params.addChoice (idPrefix + "char", namePrefix + "Character", { "Clean", "Opto" }, dsp::CompSettings::clean);
+    juce::StringArray valves;
+    for (int v = 0; v < dsp::CompSettings::numValves; ++v) valves.add (dsp::ValveStage::model (v).name);
+    c.valve    = &params.addChoice (idPrefix + "valve", namePrefix + "Valve", valves, dsp::CompSettings::valveOff);
+    c.color    = &params.add (idPrefix + "color", namePrefix + "Valve Color", ParamType::Continuous, linRange (0, 200, 1.0f), 100.0f, " %");
+    c.mix      = &params.add (idPrefix + "mix", namePrefix + "Mix", ParamType::Continuous, linRange (0, 100, 1.0f), 100.0f, " %");
+    c.scOn     = &params.addToggle (idPrefix + "sc", namePrefix + "Sidechain HP");
+    c.scFreq   = &params.add (idPrefix + "sc.freq", namePrefix + "Sidechain HP Freq", ParamType::Continuous, logRange (20.0f, 500.0f), 100.0f, " Hz");
 }
 
 static void createUtilityParams (ParamRegistry& params, UtilityFx& u, const juce::String& idPrefix, const juce::String& namePrefix)
@@ -315,6 +331,41 @@ void Engine::createFxParams (ChannelFx& c, const juce::String& p, const juce::St
         sa.warmth = &params.add (saP + "warmth", lbl ("Saturation") + "Warmth", ParamType::Continuous, linRange (0, 100, 1.0f), 30.0f, " %");
         sa.mix    = &params.add (saP + "mix", lbl ("Saturation") + "Mix", ParamType::Continuous, linRange (0, 100, 1.0f), 50.0f, " %");
         sa.output = &params.add (saP + "output", lbl ("Saturation") + "Output", ParamType::Continuous, linRange (-12, 12, 0.1f), 0.0f, " dB");
+        sa.mode   = &params.addChoice (saP + "mode", lbl ("Saturation") + "Mode", { "Clean", "Tape", "Tube" }, dsp::SaturatorSettings::clean);
+        sa.speed  = &params.addChoice (saP + "speed", lbl ("Saturation") + "Tape Speed", { "7.5 ips", "15 ips", "30 ips" }, dsp::SaturatorSettings::ips15);
+        {
+            // Reverb: ids "in1.rev.*" / "in1.rev2.*" ...
+            auto& rv = c.reverbs[(size_t) k];
+            const auto rp = p + fxPart (Fx::reverb, k) + ".";
+            const auto rn = lbl ("Reverb");
+            rv.on       = &params.addToggle (rp + "on", rn + "On");
+            rv.space    = &params.addChoice (rp + "space", rn + "Space", dsp::Reverb::spaceNames(), dsp::ReverbSettings::hall);
+            rv.decay    = &params.add (rp + "decay", rn + "Decay", ParamType::Continuous, logRange (0.2f, 20.0f), 1.8f, " s");
+            rv.tone     = &params.add (rp + "tone", rn + "Tone", ParamType::Continuous, linRange (-100, 100, 1.0f), 0.0f, " %");
+            rv.mix      = &params.add (rp + "mix", rn + "Mix", ParamType::Continuous, linRange (0, 100, 1.0f), 20.0f, " %");
+            rv.preDelay = &params.add (rp + "predelay", rn + "Pre-Delay", ParamType::Continuous, linRange (0, 250, 1.0f), 10.0f, " ms");
+            rv.size     = &params.add (rp + "size", rn + "Size", ParamType::Continuous, linRange (0, 100, 1.0f), 50.0f, " %");
+            rv.motion   = &params.add (rp + "motion", rn + "Motion", ParamType::Continuous, linRange (0, 100, 1.0f), 50.0f, " %");
+            rv.lowCut   = &params.add (rp + "lowcut", rn + "Low Cut", ParamType::Continuous, logRange (20.0f, 1000.0f), 120.0f, " Hz");
+            rv.highCut  = &params.add (rp + "highcut", rn + "High Cut", ParamType::Continuous, logRange (1000.0f, 20000.0f), 12000.0f, " Hz");
+            rv.width    = &params.add (rp + "width", rn + "Width", ParamType::Continuous, linRange (0, 150, 1.0f), 100.0f, " %");
+        }
+        {
+            // De-Esser: ids "in1.ds.*" / "in1.ds2.*" ...; split 0 = Split (band only), 1 = Wide.
+            auto& ds = c.deessers[(size_t) k];
+            const auto dsP = p + fxPart (Fx::deesser, k) + ".";
+            const auto dn = lbl ("De-Esser");
+            ds.on       = &params.addToggle (dsP + "on", dn + "On");
+            ds.thr      = &params.add (dsP + "thr", dn + "Threshold", ParamType::Continuous, linRange (-60, 0, 0.1f), -30.0f, " dB");
+            ds.range    = &params.add (dsP + "range", dn + "Range", ParamType::Continuous, linRange (0, 20, 0.1f), 6.0f, " dB");
+            ds.mode     = &params.addChoice (dsP + "mode", dn + "Mode", { "Single Vocal", "Allround" }, dsp::DeEsserSettings::singleVocal);
+            ds.split    = &params.addChoice (dsP + "band", dn + "Band", { "Split", "Wide" }, 0);
+            ds.lo       = &params.add (dsP + "lo", dn + "Low", ParamType::Continuous, logRange (2000.0f, 12000.0f), 5000.0f, " Hz");
+            ds.hi       = &params.add (dsP + "hi", dn + "High", ParamType::Continuous, logRange (4000.0f, 20000.0f), 12000.0f, " Hz");
+            ds.look     = &params.addChoice (dsP + "look", dn + "Lookahead", { "Off", "1 ms", "2 ms", "3 ms" }, 0);
+            ds.link     = &params.addToggle (dsP + "link", dn + "Stereo Link", true);
+            ds.audition = &params.addToggle (dsP + "audition", dn + "Audition");
+        }
         if (k < kScInstances)
         {
             // Sidechain EQ: ids "in1.sc.*" / "in1.sc2.*"; source = key channel + 1 (0 = none).
@@ -419,6 +470,7 @@ void Engine::createFxParams (ChannelFx& c, const juce::String& p, const juce::St
         v.amount  = &params.add (vp + "amount", n + "Studio Voice Amount", ParamType::Continuous, linRange (0, 100, 1.0f), 50.0f, " %");
         v.profile = &params.addChoice (vp + "profile", n + "Studio Voice Profile", dsp::StudioVoice::profileNames(), dsp::StudioVoice::podcast);
         v.learned = &params.addToggle (vp + "learned", n + "Studio Voice Mic Learned");
+        v.pitch   = &params.add (vp + "pitch", n + "Studio Voice Pitch", ParamType::Continuous, linRange (0, 400, 0.1f), 0.0f, " Hz");
         for (int b = 0; b < match::kBands; ++b)
             v.mic[(size_t) b] = &params.add (vp + "mic" + juce::String (b + 1), n + "Studio Voice Mic " + juce::String (juce::roundToInt (match::bandFreq (b))) + " Hz",
                                              ParamType::Continuous, linRange (-60, 40, 0.01f), 0.0f, " dB");
@@ -955,6 +1007,11 @@ Engine::StreamHealth Engine::getStreamHealth (const IoTarget& t, bool input) con
     StreamHealth h;
     if (t.kind == IoTarget::Kind::None) return h;
     if (t.kind == IoTarget::Kind::Virtual) { h.state = StreamHealth::State::noDriver; return h; }
+    if (t.kind == IoTarget::Kind::Midi)
+    {
+        h.state = midiHub->isOpen (t.deviceName) ? StreamHealth::State::ok : StreamHealth::State::offline;
+        return h;
+    }
 
     const auto nowMs = juce::Time::currentTimeMillis();
     auto collect = [&h, nowMs] (const DropoutLog& log)
@@ -1025,7 +1082,10 @@ void Engine::updateDropoutLogs()
             const int before = log.seen;
             track (log, s.underruns.load());
             // hydra.log: one line per stream at most every 5 s (the rest is summed up in the next line).
-            log.unlogged += juce::jmax (0, log.seen - before);
+            const int grew = juce::jmax (0, log.seen - before);
+            log.unlogged += grew;
+            glitchCur.drops += grew;   // glitch guard
+            if (grew > glitchCur.worstDrops) { glitchCur.worstDrops = grew; glitchCur.worst = s.target.describe(); }
             if (log.unlogged > 0 && nowMs - log.lastLogged >= 5000)
             {
                 const double ms = s.latencyFrames.load() * 1000.0 / juce::jmax (1.0, s.getDeviceRate());
@@ -1041,6 +1101,122 @@ void Engine::updateDropoutLogs()
         for (auto& s : current->outs) keep (*s, false);
     }
     dropoutLogs = std::move (next);
+}
+
+//==============================================================================
+void Engine::resetGlitchHistory (double quietMs)
+{
+    glitchHistory.fill ({});
+    glitchCur = {};
+    glitchPos = glitchTicks = glitchFilled = 0;
+    glitchSeenOver = overloads.load (std::memory_order_relaxed);
+    glitchSeenHeld = heldUp.load (std::memory_order_relaxed);
+    glitchSeenLate = lateCallbacks.load (std::memory_order_relaxed);
+    glitchSeenXruns = masterDevice != nullptr ? juce::jmax (0, masterDevice->getXRunCount()) : 0;
+    glitchQuietUntilMs = juce::Time::getMillisecondCounterHiRes() + quietMs;
+}
+
+juce::String Engine::describeGlitches (int seconds) const
+{
+    // Sums of the last 'seconds' entries (newest first).
+    GlitchSecond sum;
+    int bad = 0, counted = 0;
+    std::map<juce::String, int> perStream;
+    for (int k = 0; k < juce::jmin (seconds, glitchFilled); ++k)
+    {
+        const auto& e = glitchHistory[(size_t) ((glitchPos - k + (int) glitchHistory.size()) % (int) glitchHistory.size())];
+        ++counted;
+        bad += e.bad() ? 1 : 0;
+        sum.overloads += e.overloads; sum.heldUp += e.heldUp; sum.late += e.late;
+        sum.xruns += e.xruns; sum.drops += e.drops;
+        if (e.worst.isNotEmpty()) perStream[e.worst] += e.worstDrops;
+    }
+    juce::String worst;
+    int most = 0;
+    for (auto& [name, d] : perStream) if (d > most) { most = d; worst = name; }
+
+    juce::String t;
+    t << bad << " of the last " << counted << " s with glitches (blocks not ready in time " << (juce::int64) sum.overloads
+      << ", " << (juce::int64) sum.heldUp << " of them held up by Windows / a driver; overloads reported by the driver "
+      << sum.xruns << "; stream dropouts " << sum.drops;
+    if (worst.isNotEmpty()) t << ", most on " << worst;
+    t << "; late callbacks " << (juce::int64) sum.late << ")";
+    return t;
+}
+
+void Engine::updateGlitchGuard()
+{
+    // Called 10x per second; one history entry per second (see autoRestartOnGlitch).
+    const double nowMs = juce::Time::getMillisecondCounterHiRes();
+    const auto starts = masterStarts.load();
+    if (masterDevice == nullptr || ! running || starts != glitchStarts)
+    {
+        glitchStarts = starts;
+        resetGlitchHistory (15000.0);   // a new / restarted master: its first seconds often glitch, that is no trouble yet
+        return;
+    }
+    if (++glitchTicks < 10) return;
+    glitchTicks = 0;
+
+    auto& cur = glitchCur;
+    const auto over = overloads.load (std::memory_order_relaxed), held = heldUp.load (std::memory_order_relaxed);
+    const auto late = lateCallbacks.load (std::memory_order_relaxed);
+    cur.overloads = over - glitchSeenOver;
+    cur.heldUp = held - glitchSeenHeld;
+    cur.late = late - glitchSeenLate;
+    glitchSeenOver = over; glitchSeenHeld = held; glitchSeenLate = late;
+    if (const int x = masterDevice->getXRunCount(); x >= 0)
+    {
+        cur.xruns = juce::jmax (0, x - glitchSeenXruns);
+        glitchSeenXruns = x;
+    }
+    const bool quiet = nowMs < glitchQuietUntilMs;
+    if (quiet) cur = {};   // the settling time after a start does not count
+    glitchPos = (glitchPos + 1) % (int) glitchHistory.size();
+    glitchHistory[(size_t) glitchPos] = cur;
+    glitchFilled = juce::jmin (glitchFilled + 1, (int) glitchHistory.size());
+    glitchCur = {};
+    if (quiet || glitchFilled < kGlitchWindow) return;
+
+    int bad = 0;
+    for (int k = 0; k < kGlitchWindow; ++k)
+        bad += glitchHistory[(size_t) ((glitchPos - k + (int) glitchHistory.size()) % (int) glitchHistory.size())].bad() ? 1 : 0;
+    if (bad < kGlitchSeconds) return;
+
+    // Lasting trouble.
+    glitchRestarts.erase (std::remove_if (glitchRestarts.begin(), glitchRestarts.end(), [nowMs] (double t) { return nowMs - t > 15.0 * 60000.0; }),
+                          glitchRestarts.end());
+    const bool mayRestart = autoRestartOnGlitch && master.deviceName.isNotEmpty() && glitchRestarts.size() < 3
+                            && (glitchRestarts.empty() || nowMs - glitchRestarts.back() >= 60000.0);
+    if (mayRestart)
+    {
+        const auto what = describeGlitches (kGlitchWindow);
+        glitchRestarts.push_back (nowMs);
+        logLine ("audio keeps glitching: " + what + " - restarting the audio engine (automatic restart "
+                 + juce::String ((int) glitchRestarts.size()) + " of at most 3 in 15 min)");
+        glitchLoggedMs = nowMs;
+        restartMaster ("glitch guard");   // reopens the master; the new graph reopens every stream
+        resetGlitchHistory (15000.0);     // starts over with the new device (and its settling time)
+        return;
+    }
+    if (nowMs - glitchLoggedMs >= 60000.0)
+    {
+        glitchLoggedMs = nowMs;
+        logLine ("audio keeps glitching: " + describeGlitches (kGlitchWindow)
+                 + (! autoRestartOnGlitch ? juce::String (" (automatic restart is off: Settings > Audio)")
+                    : glitchRestarts.size() >= 3 ? juce::String (" (3 automatic restarts in 15 min did not help: waiting)")
+                                                 : juce::String (" (next automatic restart in under a minute)")));
+    }
+}
+
+void Engine::logGlitchSnapshot (const juce::String& why)
+{
+    if (glitchFilled == 0) { logLine (why + " (the glitch guard has no data yet)"); return; }
+    juce::String t = why + "; glitch guard, last minute: " + describeGlitches (60);
+    bool any = false;
+    for (auto& e : glitchHistory) any |= e.bad();   // entries not filled yet are empty
+    if (! any) t << ". Hydra saw no glitch: if it crackled, the crackle came from a driver or Windows, where Hydra cannot measure it";
+    logLine (t);
 }
 
 //==============================================================================
@@ -1237,20 +1413,21 @@ std::vector<Fx> Engine::allowedFx (int ch) const
 {
     // Every effect everywhere, in the usual order of the channel's kind (where ensureBuiltins inserts them).
     if (ch < kMaxInputs || isRecTrackChannel (ch))
-        return { Fx::stems, Fx::transpose, Fx::utility, Fx::denoiser, Fx::voice, Fx::eq, Fx::gate, Fx::comp, Fx::saturation,
-                 Fx::sidechain, Fx::correction, Fx::headphone, Fx::limiter };
+        return { Fx::stems, Fx::transpose, Fx::utility, Fx::denoiser, Fx::voice, Fx::eq, Fx::gate, Fx::comp, Fx::deesser, Fx::saturation,
+                 Fx::sidechain, Fx::reverb, Fx::correction, Fx::headphone, Fx::limiter };
     return { Fx::correction, Fx::headphone, Fx::stems, Fx::transpose, Fx::denoiser, Fx::gate, Fx::utility, Fx::voice, Fx::eq,
-             Fx::sidechain, Fx::comp, Fx::saturation, Fx::limiter };
+             Fx::sidechain, Fx::comp, Fx::deesser, Fx::saturation, Fx::reverb, Fx::limiter };
 }
 
 std::vector<Fx> Engine::typicalFx (int ch) const
 {
     if (ch < kMaxInputs || isRecTrackChannel (ch))
-        return { Fx::voice, Fx::stems, Fx::transpose, Fx::utility, Fx::denoiser, Fx::eq, Fx::gate, Fx::comp, Fx::saturation,
-                 Fx::sidechain, Fx::limiter };
+        return { Fx::voice, Fx::stems, Fx::transpose, Fx::utility, Fx::denoiser, Fx::eq, Fx::gate, Fx::comp, Fx::deesser, Fx::saturation,
+                 Fx::sidechain, Fx::reverb, Fx::limiter };
     if (isHwBus (ch - kMaxInputs))
         return { Fx::correction, Fx::headphone, Fx::utility, Fx::eq, Fx::sidechain, Fx::comp, Fx::saturation, Fx::limiter };
-    return { Fx::utility, Fx::eq, Fx::sidechain, Fx::comp, Fx::saturation, Fx::limiter };
+    // Virtual outputs: a bus can be a reverb return (MIX 100 %).
+    return { Fx::utility, Fx::eq, Fx::sidechain, Fx::comp, Fx::saturation, Fx::reverb, Fx::limiter };
 }
 
 juce::String Engine::fxPart (Fx f, int k)
@@ -1258,7 +1435,8 @@ juce::String Engine::fxPart (Fx f, int k)
     const juce::String base = f == Fx::denoiser ? "dn" : f == Fx::eq ? "eq" : f == Fx::gate ? "gate" : f == Fx::comp ? "comp"
                             : f == Fx::limiter ? "lim" : f == Fx::utility ? "util" : f == Fx::stems ? "stems"
                             : f == Fx::transpose ? "tp" : f == Fx::headphone ? "hp" : f == Fx::voice ? "voice"
-                            : f == Fx::saturation ? "sat" : f == Fx::sidechain ? "sc" : "corr";
+                            : f == Fx::saturation ? "sat" : f == Fx::sidechain ? "sc" : f == Fx::reverb ? "rev"
+                            : f == Fx::deesser ? "ds" : "corr";
     return k == 0 ? base : base + juce::String (k + 1);
 }
 
@@ -1282,6 +1460,8 @@ Param* Engine::fxOnParam (int ch, Fx f, int k) const
         case Fx::voice:      return c.voices[i].on;
         case Fx::saturation: return c.saturations[i].on;
         case Fx::sidechain:  return c.sidechains[i].on;
+        case Fx::reverb:     return c.reverbs[i].on;
+        case Fx::deesser:    return c.deessers[i].on;
         default:             return nullptr;
     }
 }
@@ -1329,6 +1509,7 @@ int Engine::addBuiltin (int ch, Fx f, int index)
         for (auto* p : fxParams (ch, f, k)) p->reset();   // a fresh instance
         if (f == Fx::stems) prepareStems (fxOf (ch));
         if (f == Fx::transpose) prepareTranspose (fxOf (ch));
+        if (f == Fx::reverb) prepareReverb (fxOf (ch).reverbs[(size_t) k]);
         chain.addBuiltin (f, k, index >= 0 ? index : usualIndex (chain, f, allowedFx (ch)));
         on->set (1.0f);
         return k;
@@ -1440,6 +1621,8 @@ juce::String Engine::convertVoice (int ch, int k)
                 sa.warmth->set (d.sat.warmth * 100.0f);
                 sa.mix->set (d.sat.mix * 100.0f);
                 sa.output->set (d.sat.outputDb);
+                sa.mode->set ((float) d.sat.mode);
+                sa.speed->set ((float) d.sat.speed);
                 break;
             }
             case Fx::limiter:
@@ -1466,7 +1649,7 @@ void Engine::startVoiceLearn (int ch)
         float* dst[2] = { tmp.data(), tmp.data() + n };
         v.ring.read (dst, 2, n);
     }
-    v.analyzer.reset (sampleRate);
+    v.analyzer.reset (sampleRate, 85.0, true);
     v.learnState = VoiceFx::Learn::listening;
     v.learnProgress = 0.0f;
     v.learnMessage = "Speak normally ...";
@@ -1488,6 +1671,7 @@ void Engine::forgetVoiceLearn (int ch)
     cancelVoiceLearn (ch);
     auto& v = fxOf (ch).voices[0];
     v.learned->set (0.0f);
+    v.pitch->reset();
     for (auto* m : v.mic) m->reset();
 }
 
@@ -1517,9 +1701,12 @@ void Engine::updateVoices()
             {
                 v.listening.store (false, std::memory_order_release);
                 for (int b = 0; b < match::kBands; ++b) v.mic[(size_t) b]->set (c[(size_t) b]);
+                const double f0 = v.analyzer.pitchHz (0.5);
+                v.pitch->set ((float) v.analyzer.pitchHz (0.1));
                 v.learned->set (1.0f);
                 v.learnState = VoiceFx::Learn::done;
-                v.learnMessage = "Learned: EQ matched to this mic";
+                v.learnMessage = f0 > 0.0 ? "Learned: EQ matched to this mic (voice around " + juce::String (juce::roundToInt (f0)) + " Hz)"
+                                          : juce::String ("Learned: EQ matched to this mic");
             }
             else if (v.analyzer.totalSeconds() >= kGiveUpSeconds)
             {
@@ -1534,6 +1721,7 @@ void Engine::updateVoices()
         {
             key = (uint64_t) v.profileIndex() + 1;
             for (auto* m : v.mic) key = key * 1000003ull + m->getVersion();
+            key = key * 1000003ull + v.pitch->getVersion();
         }
         if (key == v.fittedKey) continue;
         v.fittedKey = key;
@@ -1543,8 +1731,32 @@ void Engine::updateVoices()
             match::Curve from;
             for (int b = 0; b < match::kBands; ++b) from[(size_t) b] = v.mic[(size_t) b]->get();
             // The mic is matched to the reference voice (limited, 75 %), the profile's character comes on top in full.
-            const auto character = dsp::StudioVoice::character (v.profileIndex(), sampleRate);
-            const auto bands = match::fit (from, match::speechReference(), dsp::VoiceDesign::kMaxMatch, 0.75f, sampleRate, &character);
+            // With the pitch (learned since 26.11., user: "the mic has little low end, it should be boosted when it is
+            // needed, not across the board"): the reference's low end follows this voice (match::voiceReference), the
+            // profile's warmth is part of the target instead of on top (a mic that has the bass gets none added), lacks
+            // of up to 1.5 dB are left alone, up to +6 dB below 250 Hz, nothing below the voice (0.8 x its low end).
+            using SV = dsp::StudioVoice;
+            const double f0 = v.pitch->get();   // the low end of the voice's pitch range
+            std::vector<CorrectionProfile::Band> bands;
+            if (f0 <= 0.0)
+            {
+                const auto character = SV::character (v.profileIndex(), sampleRate);
+                bands = match::fit (from, match::speechReference(), dsp::VoiceDesign::kMaxMatch, 0.75f, sampleRate, &character);
+            }
+            else
+            {
+                auto target = match::voiceReference (f0);
+                const auto warmth = SV::character (v.profileIndex(), sampleRate, SV::Part::warmth);
+                for (int b = 0; b < match::kBands; ++b) target[(size_t) b] += warmth[(size_t) b];
+                const auto rest = SV::character (v.profileIndex(), sampleRate, SV::Part::rest);
+                match::FitLimits lim;
+                lim.lowHz = juce::jmax (70.0, 0.8 * f0);
+                lim.taperOct = 1.0 / 3.0;
+                lim.bassBoostDb = 6.0;
+                lim.bassNeedDb = 1.5;
+                lim.bassBoostStrength = 1.0;   // the voice's own low end is known now: a lack of it is the mic
+                bands = match::fit (from, target, dsp::VoiceDesign::kMaxMatch, 0.75f, sampleRate, &rest, lim);
+            }
             for (const auto& b : bands)
                 if (m.n < dsp::VoiceDesign::kMaxMatch) m.bands[(size_t) m.n++] = { b.type, b.freq, b.q, b.gainDb };
         }
@@ -1674,6 +1886,15 @@ void Engine::prepareTranspose (ChannelFx& s)
     t.live.store (t.dsp.get(), std::memory_order_release);
 }
 
+void Engine::prepareReverb (ReverbFx& rv)
+{
+    if (rv.dsp != nullptr) return;
+    auto r = std::make_unique<dsp::Reverb>();
+    r->prepare (sampleRate);
+    rv.dsp = std::move (r);
+    rv.live.store (rv.dsp.get(), std::memory_order_release);
+}
+
 void Engine::prepareDenoiser (DenoiserFx& d)
 {
     // Further denoisers are created when they are first used (RNNoise state is large); never on the audio thread.
@@ -1710,6 +1931,7 @@ void Engine::ensureBuiltins()
                 {
                     if (f == Fx::denoiser) prepareDenoiser (fxOf (ch).denoisers[(size_t) k]);
                     if (f == Fx::transpose) prepareTranspose (fxOf (ch));
+                    if (f == Fx::reverb) prepareReverb (fxOf (ch).reverbs[(size_t) k]);
                     chain.addBuiltin (f, k, usualIndex (chain, f, allowed));
                 }
         {   // denoisers / stems loaded from a session (or a chain pasted / removed)
@@ -1719,6 +1941,8 @@ void Engine::ensureBuiltins()
             if (chain.hasBuiltin (Fx::stems)) prepareStems (s);
             else                              releaseStems (s);
             if (chain.hasBuiltin (Fx::transpose)) prepareTranspose (s);
+            for (int k = 0; k < kFxInstances; ++k)
+                if (chain.hasBuiltin (Fx::reverb, k)) prepareReverb (s.reverbs[(size_t) k]);
         }
     }
     for (int i = 0; i < kMaxInputs; ++i)   // a removed slot keeps no stems state
@@ -1744,8 +1968,53 @@ void Engine::setBusOutput (int bus, const IoTarget& t)
     rebuildGraph();
 }
 
+void Engine::updateMidiSources()
+{
+    for (auto& s : inputs)
+    {
+        const bool wants = s.active->isOn() && s.source.kind == IoTarget::Kind::Midi;
+        const auto device = wants ? s.source.deviceName : juce::String();
+        s.midiQueue.channel.store (wants ? juce::jlimit (0, 16, s.source.channel) : 0, std::memory_order_relaxed);
+        if (device == s.midiDevice) continue;
+        if (s.midiDevice.isNotEmpty()) midiHub->removeListener (s.midiDevice, &s.midiQueue);
+        s.midiDevice = device;
+        if (device.isNotEmpty()) midiHub->addListener (device, &s.midiQueue);
+    }
+}
+
+juce::StringArray Engine::midiInputNames()
+{
+    juce::StringArray names;
+    for (auto& info : juce::MidiInput::getAvailableDevices()) names.addIfNotAlreadyThere (info.name);
+    return names;
+}
+
+bool Engine::isInstrumentChannel (int i) const noexcept
+{
+    if (! juce::isPositiveAndBelow (i, kMaxInputs)) return false;
+    const auto& s = inputs[(size_t) i];
+    return s.source.kind == IoTarget::Kind::Midi || s.plugins.hasInstrument();
+}
+
+void Engine::feedMidi (InputStrip& s, int n, bool play) noexcept
+{
+    // The notes of the last block period are spread over this block by their arrival time: every note is
+    // exactly one block late, the timing between notes stays (a drum roll does not clump at block starts).
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    const double from = s.midiLastMs > 0.0 && now - s.midiLastMs < 250.0 ? s.midiLastMs : now - 1000.0 * n / juce::jmax (1.0, sampleRate);
+    const double span = juce::jmax (1.0e-3, now - from);
+    s.midiLastMs = now;
+    s.midiQueue.drain ([&] (const midi::NoteQueue::Event& e)
+    {
+        if (! play) return;
+        const int offset = juce::jlimit (0, n - 1, (int) ((e.ms - from) / span * n));
+        s.plugins.addMidi (e.data, e.size, offset);
+    });
+}
+
 void Engine::rebuildGraph()
 {
+    updateMidiSources();
     if (masterDevice == nullptr)
         return;
 
@@ -1842,6 +2111,7 @@ void Engine::rebuildGraph()
             m.kind = IoTarget::Kind::Master; // the master's own driver: use its channels directly
         else if (t.kind == IoTarget::Kind::Device || t.kind == IoTarget::Kind::Loopback || t.kind == IoTarget::Kind::App || t.kind == IoTarget::Kind::Network)
         {
+            m.stream = true;
             m.s = findIn (t);
             if (m.s == nullptr) { m.kind = IoTarget::Kind::None; anyMissing = true; }
             else if (! m.s->deviceChannels.empty())
@@ -1853,7 +2123,10 @@ void Engine::rebuildGraph()
             }
         }
         else if (t.kind == IoTarget::Kind::Virtual)
+        {
             m.kind = IoTarget::Kind::None; // virtual driver: not installed yet
+            m.stream = true;               // counts as a device that is not connected
+        }
     }
 
     for (int b = 0; b < kMaxBuses; ++b)
@@ -1867,6 +2140,7 @@ void Engine::rebuildGraph()
             m.kind = IoTarget::Kind::Master;
         else if (t.kind == IoTarget::Kind::Device || t.kind == IoTarget::Kind::Network)
         {
+            m.stream = true;
             m.s = findOut (t);
             if (m.s == nullptr) { m.kind = IoTarget::Kind::None; anyMissing = true; }
             else if (! m.s->deviceChannels.empty())
@@ -1877,7 +2151,10 @@ void Engine::rebuildGraph()
             }
         }
         else if (t.kind == IoTarget::Kind::Virtual || t.kind == IoTarget::Kind::Loopback)
+        {
             m.kind = IoTarget::Kind::None;
+            m.stream = t.kind == IoTarget::Kind::Virtual;   // virtual driver not installed: not connected
+        }
     }
 
     publishGraph (std::move (g));
@@ -2152,6 +2429,9 @@ void Engine::timerCallback()
     for (auto& b : buses)  b.transpose.tick (callbackCount.load(), running, sampleRate);
     for (auto& t : recTracks) t.transpose.tick (callbackCount.load(), running, sampleRate);
     updateDropoutLogs();
+    updateGlitchGuard();
+    for (auto& s : inputs)   // instrument channels: is their MIDI keyboard there? (processChunk skips them if not)
+        s.midiOnline.store (s.midiDevice.isEmpty() || midiHub->isOpen (s.midiDevice), std::memory_order_relaxed);
     calibrateCycles();
     if (audioThreadNews.exchange (false, std::memory_order_acquire))
         logLine (juce::String ("audio thread: ") + (audioThreadRaised.load() ? "MMCSS Pro Audio, critical" : "could not join MMCSS Pro Audio")
@@ -2260,6 +2540,7 @@ void Engine::audioDeviceAboutToStart (juce::AudioIODevice* d)
     // The first second after a start (cold caches, the driver settling) is not counted as overloads: the first
     // block alone often took 30-40x its time (hydra.log).
     settleBlocks = (int) (sampleRate / juce::jmax (1, d->getCurrentBufferSizeSamples()));
+    masterStarts.fetch_add (1);   // the glitch guard starts over
 
     auto prepareFx = [this] (ChannelFx& s)
     {
@@ -2275,6 +2556,10 @@ void Engine::audioDeviceAboutToStart (juce::AudioIODevice* d)
             s.utilities[(size_t) k].dsp.prepare (sampleRate);
             s.voices[(size_t) k].dsp.prepare (sampleRate);
             s.saturations[(size_t) k].dsp.prepare (sampleRate);
+            s.deessers[(size_t) k].dsp.prepare (sampleRate);
+            s.deessers[(size_t) k].wasOn = false;
+            if (auto& rv = s.reverbs[(size_t) k].dsp; rv != nullptr && rv->getSampleRate() != sampleRate) rv->prepare (sampleRate);
+            else if (rv != nullptr) rv->restart();
         }
         for (auto& sc : s.sidechains) sc.dsp.prepare (sampleRate);
         if (s.transpose.dsp != nullptr) s.transpose.dsp->prepare (sampleRate);
@@ -2375,7 +2660,7 @@ void Engine::updateTraceLog()
         return juce::isPositiveAndBelow (idx, (int) current->outs.size()) ? current->outs[(size_t) idx]->target.describe() : juce::String();
     };
     static const char* stageNames[] = { "denoiser", "eq", "gate", "comp", "plugins", "limiter", "utility", "transpose",
-                                        "stems", "correction", "studio voice", "saturation", "other" };
+                                        "stems", "correction", "studio voice", "saturation", "reverb", "de-esser", "other" };
     static_assert (std::size (stageNames) == DspTimes::numStages);
 
     // The slowest block by Hydra's work, its biggest parts.
@@ -2462,6 +2747,10 @@ void Engine::audioDeviceIOCallbackWithContext (const float* const* in, int numIn
     const juce::ScopedNoDenormals noDenormals;
     if (const unsigned long tid = GetCurrentThreadId(); tid != raisedThread) { raisedThread = tid; raiseAudioThread(); }
     const auto t0 = juce::Time::getHighResolutionTicks();
+    // Glitch guard (diagnostics): this callback came more than two block periods after the previous one.
+    if (lastCallbackTicks != 0 && settleBlocks == 0 && (double) (t0 - lastCallbackTicks) * ticksToSeconds * sampleRate > 2.0 * n)
+        lateCallbacks.store (lateCallbacks.load (std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    lastCallbackTicks = t0;
     unsigned cpu0 = 0, cpu1 = 0;
     const uint64_t w0 = __rdtscp (&cpu0);
     // CPU cycles this thread used (not blocking; ~0.1-0.5 us per call): tells computing apart from being held up.
@@ -2579,13 +2868,17 @@ void Engine::processChunk (const Graph& g, const float* const* in, int numIn, fl
     // a measurement) and they are not muted (after their fade-out). Channels whose signal reaches no such bus
     // skip their effects (processStrip; wish of the user 11.11.: free DSP for what is not used).
     const int recBus = recorder.wantsRecord() ? recorder.getRecordSourceBus() : -1;
+    // An output device that is not connected (not there, or its stream failed: unplugged, driver gone) takes
+    // nothing either (wish of the user 26.11.: no effects for devices that are not connected).
     std::array<bool, kMaxBuses> busUsed {}, busOpen {};
     for (int b = 0; b < kMaxBuses; ++b)
     {
-        const auto& bus = buses[(size_t) b];
+        auto& bus = buses[(size_t) b];
         const auto& m = g.out[(size_t) b];
+        const bool outLive = m.s != nullptr && ! m.s->failed.load (std::memory_order_relaxed);
+        bus.fxOffline.store (bus.active->isOn() && m.stream && ! outLive, std::memory_order_relaxed);
         busUsed[(size_t) b] = bus.active->isOn()
-                              && (m.kind == IoTarget::Kind::Master || m.s != nullptr || b == recBus
+                              && (m.kind == IoTarget::Kind::Master || outLive || b == recBus
                                   || (monBusIndex >= 0 && b == selBus) || (run != nullptr && b == run->bus));
         busOpen[(size_t) b] = busUsed[(size_t) b] && ! (bus.mute->isOn() && bus.lastGain == 0.0f);
     }
@@ -2612,6 +2905,18 @@ void Engine::processChunk (const Graph& g, const float* const* in, int numIn, fl
             L = m.s->channel (m.ch);
             R = m.mono ? L : m.s->channel (m.chR);
         }
+        // The channel's device is not connected: its stream is missing or failed (unplugged, not there, driver gone),
+        // idle (captured app not running, no Hydra Link sender), or its MIDI keyboard is gone. Then nothing is
+        // processed for it, not even an instrument plugin (wish of the user 26.11.: it only costs resources).
+        const bool offline = s.active->isOn()
+                             && (m.kind == IoTarget::Kind::Midi
+                                     ? ! s.midiOnline.load (std::memory_order_relaxed)
+                                     : m.stream && (m.s == nullptr || m.s->failed.load (std::memory_order_relaxed)
+                                                    || m.s->idle.load (std::memory_order_relaxed)));
+        if (offline) L = R = nullptr;
+        const bool instrument = m.kind == IoTarget::Kind::Midi || (s.active->isOn() && s.plugins.hasInstrument());
+        if (instrument && L == nullptr && ! offline)
+            L = R = silence.data();   // an instrument channel without audio: the instrument plugin makes the sound
 
         if (run != nullptr && i == run->input)   // the raw source, before any processing of the strip
         {
@@ -2631,6 +2936,19 @@ void Engine::processChunk (const Graph& g, const float* const* in, int numIn, fl
 
         if (L == nullptr || ! s.active->isOn())
         {
+            // Effects paused like for a channel that is not heard (processStrip): resuming starts from silence.
+            const bool paused = s.active->isOn();
+            if (paused)
+            {
+                if (! s.fxOffline.load (std::memory_order_relaxed)) pauseFx (s);
+                if (instrument) feedMidi (s, n, false);   // notes that came before the keyboard went: dropped
+                // The delay line keeps running on silence, so a reconnect does not play what it held from before.
+                std::memset (s.l.data(), 0, (size_t) n * sizeof (float));
+                std::memset (s.r.data(), 0, (size_t) n * sizeof (float));
+                s.delay.process (s.l.data(), s.r.data(), n, delaySamples (i));
+            }
+            s.fxIdle.store (paused, std::memory_order_relaxed);
+            s.fxOffline.store (paused, std::memory_order_relaxed);
             s.lastL = s.lastR = 0.0f;
             s.lastRoute.fill (0.0f);
             if (recInputs && recorder.tapsInput (i))   // armed but nothing comes in: silence keeps the tracks aligned
@@ -2640,8 +2958,14 @@ void Engine::processChunk (const Graph& g, const float* const* in, int numIn, fl
             }
             continue;
         }
+        if (s.fxOffline.exchange (false, std::memory_order_relaxed) && instrument)
+            for (juce::uint8 ch = 0; ch < 16; ++ch)   // back after the keyboard was gone: no note keeps hanging
+            {
+                const juce::uint8 allNotesOff[3] = { (juce::uint8) (0xB0 | ch), 123, 0 };
+                s.plugins.addMidi (allNotesOff, 3, 0);
+            }
         const uint64_t tc = __rdtsc();
-        processStrip (s, L, R, n, anySolo, L == R, timed, busOpen);
+        processStrip (s, L, R, n, anySolo, L == R && ! instrument, timed, busOpen, instrument);
         trCur.slot[i] += __rdtsc() - tc;
     }
 
@@ -2812,10 +3136,38 @@ bool Engine::fxWatched (const ChannelFx& c) const noexcept
                 || c.refTap.load (std::memory_order_relaxed) != nullptr
                 || c.scUsers.load (std::memory_order_relaxed) > 0;   // the key of a Sidechain EQ (after these effects)
     for (const auto& comp : c.comps) watched |= comp.views.load (std::memory_order_relaxed) > 0;
+    for (const auto& ds : c.deessers) watched |= ds.scope->views.load (std::memory_order_relaxed) > 0;
     return watched;
 }
 
-void Engine::pauseFx (ChannelFx& c) noexcept
+void Engine::pausedMeter (ChannelFx& c, Meter& m, float* l, float* r, int n, bool mono, bool post, float gL, float gR) noexcept
+{
+    // The gates keep running while the channel is not heard (27.11., wish of the user: a muted mic with a gate
+    // showed its noise floor on the meter; a gate costs next to nothing). The rest of the chain stays paused.
+    if (mono)
+    {
+        juce::FloatVectorOperations::add (l, r, n);
+        juce::FloatVectorOperations::multiply (l, 0.5f, n);
+        std::memcpy (r, l, (size_t) n * sizeof (float));
+    }
+    if (post)
+    {
+        juce::FloatVectorOperations::multiply (l, gL, n);
+        juce::FloatVectorOperations::multiply (r, gR, n);
+    }
+    if (! c.fxBypass->isOn() && c.plugins.hasBuiltin (Fx::gate))
+        c.plugins.forEachBuiltin ([&] (Fx f, int k)
+        {
+            auto& g = c.gates[(size_t) k];
+            if (f != Fx::gate || ! g.on->isOn()) return;
+            g.dsp.process (l, r, n, g.settings (-1.0f));   // Voice Key: the denoiser is paused, a plain gate
+        });
+    const float pl = dsp::peak (l, n), pr = dsp::peak (r, n);
+    if (post) m.push (pl, pr);
+    else      m.push (pl * gL, pr * gR);
+}
+
+void Engine::pauseFx (ChannelFx& c, bool keepGates) noexcept
 {
     // The chain is skipped: resuming starts like switching the effects on (denoiser, Stems, Transpose restart).
     c.stems.wasOn = false;
@@ -2823,10 +3175,13 @@ void Engine::pauseFx (ChannelFx& c) noexcept
     for (int k = 0; k < kFxInstances; ++k)
     {
         c.denoisers[(size_t) k].wasOn = false;
-        c.gates[(size_t) k].dsp.shownGain.store (1.0f, std::memory_order_relaxed);
+        if (! keepGates) c.gates[(size_t) k].dsp.shownGain.store (1.0f, std::memory_order_relaxed);
         c.comps[(size_t) k].gr.store (0.0f, std::memory_order_relaxed);
         c.comps[(size_t) k].inPeak.store (0.0f, std::memory_order_relaxed);
         c.voices[(size_t) k].dsp.compGr.store (0.0f, std::memory_order_relaxed);
+        if (auto* rv = c.reverbs[(size_t) k].live.load (std::memory_order_relaxed)) rv->restart();   // no old tail on resume
+        c.deessers[(size_t) k].wasOn = false;   // no old lookahead audio on resume
+        c.deessers[(size_t) k].gr.store (0.0f, std::memory_order_relaxed);
     }
 }
 
@@ -2851,7 +3206,7 @@ void Engine::runFxChain (ChannelFx& s, float* l, float* r, int n, bool timed, bo
         s.dspTimes.add (stage, t - mark);
         mark = t;
     };
-    uint32_t ran = 0;   // bit k: denoiser k / gate k / compressor k ran (shifted by 0 / 8 / 16)
+    uint32_t ran = 0;   // bit k: denoiser k / gate k / compressor k / de-esser k ran (shifted by 0 / 8 / 16 / 24)
     int latency = 0;
     bool tapped = false;
     const int tapEq = s.spectrum.eqInstance.load (std::memory_order_relaxed);
@@ -2893,7 +3248,8 @@ void Engine::runFxChain (ChannelFx& s, float* l, float* r, int n, bool timed, bo
                 case Fx::comp:
                     if (! s.comps[i].on->isOn()) break;
                     s.comps[i].tapInput (l, r, n);
-                    s.comps[i].dsp.process (l, r, n, s.comps[i].settings());
+                    s.comps[i].dsp.process (l, r, n, s.comps[i].settings(),
+                                            s.comps[i].views.load (std::memory_order_relaxed) > 0 ? s.comps[i].scope.get() : nullptr);
                     s.comps[i].gr.store (s.comps[i].dsp.lastGr, std::memory_order_relaxed);
                     ran |= 1u << (16 + k);
                     lap (DspTimes::comp);
@@ -2930,10 +3286,52 @@ void Engine::runFxChain (ChannelFx& s, float* l, float* r, int n, bool timed, bo
                     break;
                 }
                 case Fx::saturation:
-                    if (! s.saturations[i].on->isOn()) break;
-                    s.saturations[i].dsp.process (l, r, n, s.saturations[i].settings());
+                {
+                    auto& sa = s.saturations[i];
+                    const bool on = sa.on->isOn();
+                    if (! on && ! sa.wasOn) break;
+                    auto st = sa.settings();
+                    if (! on) { st.mix = 0.0f; st.outputDb = 0.0f; }   // last block: glide back to dry
+                    if (on && ! sa.wasOn) sa.dsp.startFromDry();
+                    sa.wasOn = on;
+                    auto* sc = sa.scope.load (std::memory_order_acquire);
+                    const bool tap = sc != nullptr && sc->views.load (std::memory_order_relaxed) > 0;   // window open
+                    if (tap) sc->pushIn (l, r, n);
+                    sa.dsp.process (l, r, n, st);
+                    if (tap)
+                    {
+                        sc->pushOut (l, r, n);
+                        sc->mode.store (sa.dsp.activeMode(), std::memory_order_relaxed);
+                        sc->biasShift.store ((float) sa.dsp.tube.shiftNow(), std::memory_order_relaxed);
+                    }
                     lap (DspTimes::saturation);
                     break;
+                }
+                case Fx::reverb:
+                {
+                    // Called while off too: it fades its wet signal out, then returns at once.
+                    auto& rv = s.reverbs[i];
+                    if (auto* d = rv.live.load (std::memory_order_acquire))
+                    {
+                        d->process (l, r, n, rv.settings(), rv.on->isOn());
+                        lap (DspTimes::reverb);
+                    }
+                    break;
+                }
+                case Fx::deesser:
+                {
+                    auto& ds = s.deessers[i];
+                    if (! ds.on->isOn()) break;
+                    if (! ds.wasOn) { ds.dsp.reset(); ds.wasOn = true; }   // no old lookahead audio
+                    // The waveform of the window: only on the audio thread (the export thread runs chains too).
+                    ds.dsp.process (l, r, n, ds.settings(), trace ? ds.scope.get() : nullptr);
+                    ds.gr.store (ds.dsp.lastGr, std::memory_order_relaxed);
+                    ds.level.store (ds.dsp.lastLevelDb, std::memory_order_relaxed);
+                    latency += ds.dsp.latencySamples();
+                    ran |= 1u << (24 + k);
+                    lap (DspTimes::deesser);
+                    break;
+                }
                 case Fx::sidechain:
                 {
                     if (k >= kScInstances) break;
@@ -3018,13 +3416,14 @@ void Engine::runFxChain (ChannelFx& s, float* l, float* r, int n, bool timed, bo
         s.denoisers[i].wasOn = (ran >> k) & 1u;
         if (! ((ran >> (8 + k)) & 1u)) s.gates[i].dsp.shownGain.store (1.0f, std::memory_order_relaxed);
         if (! ((ran >> (16 + k)) & 1u)) { s.comps[i].gr.store (0.0f, std::memory_order_relaxed); s.comps[i].inPeak.store (0.0f, std::memory_order_relaxed); }
+        if (! ((ran >> (24 + k)) & 1u)) { s.deessers[i].wasOn = false; s.deessers[i].gr.store (0.0f, std::memory_order_relaxed); }
     }
     s.dspLatency.store (latency, std::memory_order_relaxed);
     if (! tapped) s.spectrum.push (l, r, n);   // the shown EQ is not in the chain: the analyzer shows the chain's output
 }
 
 void Engine::processStrip (InputStrip& s, const float* srcL, const float* srcR, int n, bool anySolo, bool monoSource, bool timed,
-                           const std::array<bool, kMaxBuses>& busOpen) noexcept
+                           const std::array<bool, kMaxBuses>& busOpen, bool instrument) noexcept
 {
     // Profiling (DSP view open): each lap adds the time since the previous lap to a stage.
     auto mark = timed ? juce::Time::getHighResolutionTicks() : 0;
@@ -3041,9 +3440,13 @@ void Engine::processStrip (InputStrip& s, const float* srcL, const float* srcR, 
     std::memcpy (r, srcR, (size_t) n * sizeof (float));
 
     const float trim = dbToGain (s.trim->get(), -100.0f);
-    dsp::applyRamp (l, n, s.lastTrim, trim);
-    dsp::applyRamp (r, n, s.lastTrim, trim);
-    s.lastTrim = trim;
+    auto applyTrim = [&]
+    {
+        dsp::applyRamp (l, n, s.lastTrim, trim);
+        dsp::applyRamp (r, n, s.lastTrim, trim);
+        s.lastTrim = trim;
+    };
+    if (! instrument) applyTrim();   // an instrument channel: Gain acts on what the instrument plays (after the chain)
     s.preMeter.push (dsp::peak (l, n), dsp::peak (r, n));
 
     // Multitrack recorder: Pre effects = here (after the Gain knob, before MONO and the effects), Post effects = after the chain.
@@ -3056,8 +3459,8 @@ void Engine::processStrip (InputStrip& s, const float* srcL, const float* srcR, 
     }
 
     // Nothing of this channel can be heard (muted / another channel soloed, fader at -inf, not routed to a bus
-    // that is heard) and it has faded out: skip its effects, Sync Delay and routing. Its meter shows the level
-    // before the effects. Resuming starts from silence (fader and sends fade in, denoiser, Stems and Transpose
+    // that is heard) and it has faded out: skip its effects (except the gates: pausedMeter), Sync Delay and
+    // routing. Its meter shows the level after the gates. Resuming starts from silence (fader and sends fade in, denoiser, Stems and Transpose
     // restart, the delay line holds silence), like switching the channel on. Open views that show the effects'
     // output (EQ spectrum, Stems levels, compressor window) and Find Key keep it running.
     {
@@ -3074,15 +3477,17 @@ void Engine::processStrip (InputStrip& s, const float* srcL, const float* srcR, 
         if (! heard && ! fxWatched (s) && ! recTapFx)   // recorded with effects: they keep running
         {
             s.fxIdle.store (true, std::memory_order_relaxed);
+            if (instrument) feedMidi (s, n, false);   // nobody hears it: its notes are dropped
             const float fader = dbToGain (s.gain->get());
             const float pan = s.pan->get();
             const float panL = pan > 0.0f ? 1.0f - pan : 1.0f;
             const float panR = pan < 0.0f ? 1.0f + pan : 1.0f;
-            s.meter.push (dsp::peak (l, n) * fader * panL, dsp::peak (r, n) * fader * panR);
+            if (instrument) s.meter.push (dsp::peak (l, n) * fader * panL, dsp::peak (r, n) * fader * panR);   // silence
+            else pausedMeter (s, s.meter, l, r, n, s.mono->isOn(), s.fxPost->isOn(), fader * panL, fader * panR);
             s.meter.muted.store (silentNow, std::memory_order_relaxed);
             s.lastL = s.lastR = 0.0f;
             s.lastRoute.fill (0.0f);
-            pauseFx (s);
+            pauseFx (s, ! instrument);
             // The delay line keeps running on silence, so resuming does not play what it held from before.
             std::memset (l, 0, (size_t) n * sizeof (float));
             std::memset (r, 0, (size_t) n * sizeof (float));
@@ -3100,7 +3505,19 @@ void Engine::processStrip (InputStrip& s, const float* srcL, const float* srcR, 
     auto runChain = [&]
     {
         lap (DspTimes::other);
+        if (instrument) feedMidi (s, n, true);
         runFxChain (s, l, r, n, timed, ! monoSource);
+        s.plugins.clearMidi();
+        if (instrument)
+        {
+            applyTrim();
+            if (s.mono->isOn())
+            {
+                juce::FloatVectorOperations::add (l, r, n);
+                juce::FloatVectorOperations::multiply (l, 0.5f, n);
+                std::memcpy (r, l, (size_t) n * sizeof (float));
+            }
+        }
         if (recTapFx)
         {
             std::memcpy (s.recL.data(), l, (size_t) n * sizeof (float));
@@ -3112,13 +3529,14 @@ void Engine::processStrip (InputStrip& s, const float* srcL, const float* srcR, 
     };
     // MONO comes first (13.11., wish of the user): stereo effects after it work again (a reverb or Utility width
     // makes the mono channel wide). For a mono result at the end: Utility (Mono) as the last block, or the output.
-    if (s.mono->isOn())
+    // An instrument channel: MONO after the instrument (runChain), the fader always after the chain.
+    if (s.mono->isOn() && ! instrument)
     {
         juce::FloatVectorOperations::add (l, r, n);
         juce::FloatVectorOperations::multiply (l, 0.5f, n);
         std::memcpy (r, l, (size_t) n * sizeof (float));
     }
-    const bool post = s.fxPost->isOn();
+    const bool post = s.fxPost->isOn() && ! instrument;
     if (! post) runChain();
 
     const bool silent = anySolo ? ! s.solo->isOn() : s.mute->isOn();   // a soloed channel plays even if muted
@@ -3185,9 +3603,9 @@ void Engine::processRecTrack (RecTrack& t, int n, bool anySolo, bool timed) noex
     if ((silent || fader <= 0.0f) && t.lastL == 0.0f && t.lastR == 0.0f && ! fxWatched (t))
     {
         t.fxIdle.store (true, std::memory_order_relaxed);
-        t.meter.push (dsp::peak (l, n) * fader * panL, dsp::peak (r, n) * fader * panR);
+        pausedMeter (t, t.meter, l, r, n, t.mono->isOn(), t.fxPost->isOn(), fader * panL, fader * panR);
         t.meter.muted.store (silent, std::memory_order_relaxed);
-        pauseFx (t);
+        pauseFx (t, true);
         std::memset (l, 0, (size_t) n * sizeof (float));
         std::memset (r, 0, (size_t) n * sizeof (float));
         return;
@@ -3264,17 +3682,17 @@ void Engine::processBus (Bus& b, int n, bool timed, bool used) noexcept
     float* r = b.r.data();
 
     // Not heard (nothing takes its signal, or muted and faded out) and no view open: skip its effects.
-    // The meter shows the level before the effects; resuming fades in from silence (see processStrip).
+    // The meter shows the level after the gates (they keep running); resuming fades in from silence (see processStrip).
     if ((! used || (b.mute->isOn() && b.lastGain == 0.0f)) && ! fxWatched (b))
     {
         b.fxIdle.store (true, std::memory_order_relaxed);
         const float fader = dbToGain (b.gain->get());
-        b.meter.push (dsp::peak (l, n) * fader, dsp::peak (r, n) * fader);
+        pausedMeter (b, b.meter, l, r, n, b.mono->isOn(), b.fxPost->isOn(), fader, fader);
         b.meter.muted.store (b.mute->isOn(), std::memory_order_relaxed);
         std::memset (l, 0, (size_t) n * sizeof (float));
         std::memset (r, 0, (size_t) n * sizeof (float));
         b.lastGain = 0.0f;
-        pauseFx (b);
+        pauseFx (b, true);
         b.delay.process (l, r, n, delaySamples (busChannel (b.index)));
         lap (DspTimes::other);
         return;

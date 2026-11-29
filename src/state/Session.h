@@ -71,6 +71,7 @@ public:
         bool eqShowInput = false;      // EQ window: grey spectrum of the signal before the EQ behind the coloured one
         bool pickerShowAll = false;    // device picker: every device, also those that do not fit the channel (Hydra's own cables, hardware on B buses ...)
         bool autoReconnect = true;     // reopen devices that went offline as soon as they are back (Engine::autoReconnect)
+        bool autoRestartOnGlitch = false; // restart the audio engine when the sound keeps glitching (Engine::autoRestartOnGlitch)
         bool adaptiveStrips = true;    // with room to spare the strips grow (up to StripArea::kMaxGrow), groups stay compact and centred
         bool horizontalStrips = false; // channels as rows (fader sideways) instead of vertical strips
         bool fitWindow = true;         // the window takes the size the channels need each time it appears (and when channels change)
@@ -92,6 +93,7 @@ public:
         juce::String cameraPhone;      // whose camera (phone name), empty = any paired phone that offers its camera
         bool remoteEnabled = false;    // Hydra Remote: phones / tablets control Hydra in the browser (remote/RemoteControl.h)
         int remotePort = 6981;         // TCP port of the web app (remote::kDefaultPort)
+        bool dashLocal = false;        // dashboards on this PC (Tools > Dashboards): the web app runs on 127.0.0.1 even with Remote off
         juce::String remoteCode;       // access code (in the file only encrypted for this Windows user, DPAPI); empty = new one when switched on
         bool updateCheck = true;       // look for new releases on GitHub (state/Updater.h) at start and every 6 h
         bool updateBeta = false;       // beta versions (GitHub pre-releases) count as updates too

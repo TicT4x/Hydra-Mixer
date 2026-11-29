@@ -44,10 +44,18 @@ juce::String VacCables::status() const
     return lastResult;
 }
 
-int VacCables::cableOf (const IoTarget& t) const
+int VacCables::cableOf (const IoTarget& t) const { return cableOnSide (t, -1); }
+
+int VacCables::cableOf (const IoTarget& t, bool input) const
+{
+    return cableOnSide (t, input && t.kind != IoTarget::Kind::Loopback ? 1 : 0);
+}
+
+int VacCables::cableOnSide (const IoTarget& t, int side) const
 {
     if (! usesWindowsEndpoint (t) || ! vac::isCableEndpoint (t.deviceName)) return 0;
-    for (auto& e : eps) if (e.friendly == t.deviceName) return e.cable;   // asked from the driver
+    // Asked from the driver; a name two cables share means the lowest one (as for the streams, vac::findEndpoint).
+    if (auto* e = vac::findEndpoint (eps, t.deviceName, side)) return e->cable;
     const auto desc = t.deviceName.upToLastOccurrenceOf (" (", false, false).trim();
     if (const int k = vac::cableNumberOf (desc); k > 0) return k;
     for (auto& r : renames)   // renamed by Hydra: its original name has the number
@@ -68,13 +76,13 @@ juce::StringArray VacCables::usersOf (int cable) const
     for (int i = 0; i < kMaxInputs; ++i)
     {
         const auto& s = engine.inputs[(size_t) i];
-        if (engine.isInputActive (i) && cableOf (s.source) == cable)
+        if (engine.isInputActive (i) && cableOf (s.source, true) == cable)
             users.add (("In " + juce::String (i + 1) + " " + s.name).trim());
     }
     for (int b = 0; b < kMaxBuses; ++b)
     {
         const auto& bus = engine.buses[(size_t) b];
-        if (engine.isBusActive (b) && cableOf (bus.output) == cable)
+        if (engine.isBusActive (b) && cableOf (bus.output, false) == cable)
             users.add ((busLabel (b) + " " + bus.name).trim());
     }
     return users;
@@ -84,9 +92,9 @@ int VacCables::usedSides (int cable) const
 {
     int sides = 0;
     for (int i = 0; i < kMaxInputs; ++i)
-        if (engine.isInputActive (i) && cableOf (engine.inputs[(size_t) i].source) == cable) sides |= 1;
+        if (engine.isInputActive (i) && cableOf (engine.inputs[(size_t) i].source, true) == cable) sides |= 1;
     for (int b = 0; b < kMaxBuses; ++b)
-        if (engine.isBusActive (b) && cableOf (engine.buses[(size_t) b].output) == cable) sides |= 2;
+        if (engine.isBusActive (b) && cableOf (engine.buses[(size_t) b].output, false) == cable) sides |= 2;
     return sides;
 }
 
@@ -97,7 +105,7 @@ bool VacCables::repairTargets()
     auto fix = [&] (IoTarget& t, bool capture)
     {
         if (t.kind != IoTarget::Kind::Device || ! t.typeName.startsWith ("Windows Audio")) return;
-        const int k = cableOf (t);
+        const int k = cableOf (t, capture);
         if (k <= 0) return;
         for (auto& e : eps) if (e.cable == k && e.capture == capture && e.friendly == t.deviceName) return;   // fine
         for (auto& e : eps)
@@ -139,7 +147,13 @@ bool VacCables::isReusable (int cable) const
     if (! state.installed || usedSides (cable) != 0) return false;
     if (cable < 1 || cable > state.numCables || othersOn (vac::streams(), cable)) return false;
     int sides = 0;   // both sides must be known to Windows (shown or hidden)
-    for (auto& e : eps) if (e.cable == cable) sides |= e.capture ? 2 : 1;
+    for (auto& e : eps)
+        if (e.cable == cable)
+        {
+            sides |= e.capture ? 2 : 1;
+            // A name a lower cable also has (same side) would mean that one (vac::findEndpoint): not until renamed.
+            if (vac::findEndpoint (eps, e.friendly, e.capture ? 1 : 0)->cable != cable) return false;
+        }
     return sides == 3;
 }
 
@@ -200,7 +214,7 @@ void VacCables::tickHiding (bool ownSide, bool unused, std::vector<juce::String>
         auto consider = [&] (const IoTarget& t, bool input)
         {
             if (! ownSide || t.kind != IoTarget::Kind::Device || ! t.typeName.startsWith ("Windows Audio")) return;
-            const int k = cableOf (t);
+            const int k = cableOf (t, input);
             if (k <= 0 || othersOn (k, input)) return;
             const auto key = juce::String (k) + (input ? "c" : "r");
             if (engine.getIoLatency (t, input).transport.isNotEmpty()) notStreaming.erase (key);

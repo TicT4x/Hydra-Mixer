@@ -7,13 +7,14 @@ namespace hydra
 /** Where a strip gets its audio from / where a bus sends its audio to. */
 struct IoTarget
 {
-    enum class Kind { None = 0, Master, Device, Loopback, Virtual, App, Network };   // numbers are stored in session.xml
+    enum class Kind { None = 0, Master, Device, Loopback, Virtual, App, Network, Midi };   // numbers are stored in session.xml
 
     Kind kind = Kind::None;
     juce::String typeName;   // JUCE device type ("Windows Audio (Low Latency Mode)", ...)
     juce::String deviceName; // device / endpoint friendly name, the .exe names for Kind::App ("a.exe|b.exe", see apps()),
                              // Kind::Network: "<stream>@<sender>" (input) or "hydralink://host:port/stream?..." (output, net::Destination)
-    int channel = 0;         // first channel of the stereo pair (0-based)
+    int channel = 0;         // first channel of the stereo pair (0-based); Kind::Midi: MIDI channel 1..16, 0 = all
+                             // (Kind::Midi: deviceName = MIDI input device; the channel is played by an instrument plugin)
     bool mono = false;       // use a single channel, duplicated to L/R
     int virtualIndex = 0;    // 0..7 (Virtual)
 
@@ -38,6 +39,16 @@ struct IoTarget
     std::unique_ptr<juce::XmlElement> toXml (const juce::String& tag) const;
     static IoTarget fromXml (const juce::XmlElement* e);
 };
+
+/** Pseudo app of Kind::App: Hydra's own Edge that plays the YouTube dashboard widget (remote::YouTube), recorded by
+    its process id (not by "msedge.exe": that would be every Edge). */
+inline const char* const kYouTubeApp = "Hydra YouTube";
+/** Process id of that Edge, 0 while it does not run (set by remote::YouTube). */
+std::atomic<uint32_t>& youTubeProcessId();
+/** The sound of that Edge, 48 kHz stereo interleaved, straight from its page (Web Audio, remote::YouTube): an input
+    with the source kYouTubeApp alone reads this instead of capturing the process, so Edge plays nothing to Windows.
+    One writer thread (YouTube's DevTools reader). */
+void youTubeFeed (const float* interleavedStereo, int frames);
 
 /** JUCE device type name of ASIO drivers. */
 inline const char* const kAsioTypeName = "ASIO";

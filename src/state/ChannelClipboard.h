@@ -58,6 +58,21 @@ int pasteAsNewChannel (Engine&, int group, const juce::XmlElement& clip);
 bool duplicateBlock (Engine&, int channel, int slot);
 void deleteBlock (Engine&, int channel, int slot);
 
+/** Blocks taken out of a chain, so that they can come back exactly (undo): a chain clip of them (plugins with their
+    state, built-in effects with their instance, settings and data) and the place each one had. */
+struct Removed
+{
+    std::unique_ptr<juce::XmlElement> clip;
+    std::vector<int> places;   // ascending, one per SLOT of the clip's CHAIN
+};
+/** Removes the blocks (slot indices, any order) and returns what brings them back (clip nullptr: nothing removed). */
+Removed removeBlocks (Engine&, int channel, std::vector<int> slots);
+/** Puts removed blocks back at their places, built-in effects as the same instance (one that is in use again by now
+    is left out). Returns the number of blocks restored; places then holds where they are (-1: left out). */
+int restoreBlocks (Engine&, int channel, Removed&);
+/** After restoreBlocks: removes the same blocks again (and keeps their current state for the next restore). */
+void removeAgain (Engine&, int channel, Removed&);
+
 /** File type of an exported EQ (an fx clip of an EQ). */
 inline const char* const kEqExtension = ".hydraeq";
 } // namespace hydra::clip

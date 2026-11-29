@@ -50,6 +50,8 @@ void apply (Style s)
     fxSaturation = pick (0xffff5a3c, 0xffd8401f);
     fxMatch      = pick (0xff5c9dff, 0xff2f6fd6);
     fxSidechain  = pick (0xffe6c35a, 0xffa8841a);
+    fxReverb     = pick (0xff9cc2ea, 0xff4a78a8);
+    fxDeEsser    = pick (0xfff29ac9, 0xffc8508e);
     fx           = pick (0xff6cacfa, 0xff3b82e0);
 }
 

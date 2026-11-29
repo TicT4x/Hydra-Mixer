@@ -165,7 +165,6 @@ target_compile_definitions(HydraMixer PRIVATE
     JUCE_PLUGINHOST_VST=0
     JUCE_PLUGINHOST_LADSPA=0
     JUCE_PLUGINHOST_LV2=0
-    JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_USE_CDREADER=0
     JUCE_USE_CDBURNER=0
@@ -176,6 +175,20 @@ target_compile_definitions(HydraMixer PRIVATE
     JUCE_MODAL_LOOPS_PERMITTED=1
     NOMINMAX
     WIN32_LEAN_AND_MEAN)
+
+# WebView2 SDK (Microsoft, fetched by tools/fetch-webview2.ps1 into external/webview2, not in git): Hydra's own
+# dashboard window (ui/DashboardWindow.*). Statically linked loader: no extra DLL next to the exe; the runtime comes
+# with Windows 11. Without the folder the window falls back to an Edge app window (HYDRA_WEBVIEW=0).
+set(HYDRA_WV2_DIR "${CMAKE_SOURCE_DIR}/external/webview2")
+if(EXISTS "${HYDRA_WV2_DIR}/include/WebView2.h" AND EXISTS "${HYDRA_WV2_DIR}/lib/WebView2LoaderStatic.lib")
+    target_compile_definitions(HydraMixer PRIVATE JUCE_WEB_BROWSER=1 JUCE_USE_WIN_WEBVIEW2=1
+        JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=1 HYDRA_WEBVIEW=1)
+    target_include_directories(HydraMixer PRIVATE "${HYDRA_WV2_DIR}/include")
+    target_link_libraries(HydraMixer PRIVATE "${HYDRA_WV2_DIR}/lib/WebView2LoaderStatic.lib" version)
+else()
+    target_compile_definitions(HydraMixer PRIVATE JUCE_WEB_BROWSER=0 HYDRA_WEBVIEW=0)
+    message(STATUS "Dashboards: no WebView2 SDK in external/webview2 (run tools/fetch-webview2.ps1) - Edge window instead")
+endif()
 
 target_link_libraries(HydraMixer
     PRIVATE
@@ -209,9 +222,9 @@ endif()
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests")
 # Offline DSP tests (run: build\<cfg>\HydraTests_artefacts\<cfg>\HydraTests.exe)
 juce_add_console_app(HydraTests PRODUCT_NAME "HydraTests")
-target_sources(HydraTests PRIVATE tests/DenoiserTest.cpp tests/SessionTest.cpp tests/MidiRangeTest.cpp tests/AppCaptureTest.cpp tests/LedTest.cpp tests/RecorderTest.cpp tests/MultitrackTest.cpp tests/AsioSecondaryTest.cpp tests/UndoTest.cpp tests/ReorderTest.cpp tests/SceneTest.cpp tests/SyncDelayTest.cpp tests/RoomAnalysisTest.cpp tests/CorrectionTest.cpp tests/DeviceNamesTest.cpp tests/FxChainTest.cpp tests/CorrectionPoolTest.cpp tests/VacTest.cpp tests/VacStreamTest.cpp tests/NetLinkTest.cpp tests/RemoteTest.cpp tests/LinkLiteTest.cpp tests/StemsTest.cpp tests/TransposeTest.cpp tests/InstallTest.cpp tests/HeadphoneTest.cpp tests/VoiceTest.cpp tests/SidechainTest.cpp tests/DspBench.cpp tests/EngineBench.cpp tests/CameraTest.cpp src/engine/PhoneCamera.cpp src/camera/VideoCodec.cpp
-    src/core/StemDsp.cpp src/engine/Stems.cpp src/core/PitchShift.cpp src/core/KeyDetect.cpp src/engine/Transpose.cpp src/core/Denoiser.cpp src/core/RoomAnalysis.cpp src/core/Correction.cpp src/core/HeadphoneEq.cpp src/core/MatchEq.cpp src/core/HiResFir.cpp src/core/ParamEq.cpp src/engine/Engine.cpp src/engine/IoStreams.cpp src/engine/VacStream.cpp src/engine/NetLink.cpp src/core/NetCodec.cpp src/core/NetCrypto.cpp src/remote/QrCode.cpp src/remote/RemoteServer.cpp src/remote/RemoteControl.cpp src/linkcore/LinkLite.cpp src/engine/AsioSecondary.cpp src/engine/Recorder.cpp src/engine/RecProject.cpp src/engine/PluginChain.cpp
-    src/midi/MidiMapper.cpp src/midi/Hotkeys.cpp src/state/Session.cpp src/state/RecorderProject.cpp src/state/CorrectionSync.cpp src/state/VoicemeeterImport.cpp src/state/UndoHistory.cpp src/state/Scenes.cpp src/state/RoomMeasurements.cpp src/state/DeviceNames.cpp src/state/ChannelClipboard.cpp src/state/Presets.cpp src/state/CorrectionPool.cpp src/state/VacControl.cpp src/state/VacCables.cpp src/state/Install.cpp src/state/Updater.cpp src/state/Autostart.cpp)
+target_sources(HydraTests PRIVATE tests/DenoiserTest.cpp tests/SessionTest.cpp tests/MidiRangeTest.cpp tests/AppCaptureTest.cpp tests/LedTest.cpp tests/RecorderTest.cpp tests/MultitrackTest.cpp tests/AsioSecondaryTest.cpp tests/UndoTest.cpp tests/ReorderTest.cpp tests/SceneTest.cpp tests/SyncDelayTest.cpp tests/RoomAnalysisTest.cpp tests/CorrectionTest.cpp tests/DeviceNamesTest.cpp tests/FxChainTest.cpp tests/CorrectionPoolTest.cpp tests/VacTest.cpp tests/VacStreamTest.cpp tests/NetLinkTest.cpp tests/RemoteTest.cpp tests/LinkLiteTest.cpp tests/StemsTest.cpp tests/TransposeTest.cpp tests/InstallTest.cpp tests/HeadphoneTest.cpp tests/VoiceTest.cpp tests/SidechainTest.cpp tests/SaturationTest.cpp tests/CompressorTest.cpp tests/ReverbTest.cpp tests/DeEsserTest.cpp tests/InstrumentTest.cpp tests/DspBench.cpp tests/EngineBench.cpp tests/CameraTest.cpp tests/YouTubeTest.cpp src/engine/PhoneCamera.cpp src/camera/VideoCodec.cpp
+    src/core/StemDsp.cpp src/engine/Stems.cpp src/core/PitchShift.cpp src/core/KeyDetect.cpp src/engine/Transpose.cpp src/core/Denoiser.cpp src/core/RoomAnalysis.cpp src/core/Correction.cpp src/core/HeadphoneEq.cpp src/core/MatchEq.cpp src/core/HiResFir.cpp src/core/ParamEq.cpp src/engine/Engine.cpp src/engine/IoStreams.cpp src/engine/VacStream.cpp src/engine/NetLink.cpp src/core/NetCodec.cpp src/core/NetCrypto.cpp src/remote/QrCode.cpp src/remote/RemoteServer.cpp src/remote/RemoteControl.cpp src/remote/MediaControl.cpp src/remote/Spotify.cpp src/remote/YouTube.cpp src/linkcore/LinkLite.cpp src/engine/AsioSecondary.cpp src/engine/Recorder.cpp src/engine/RecProject.cpp src/engine/PluginChain.cpp
+    src/midi/MidiMapper.cpp src/midi/MidiInputHub.cpp src/midi/Hotkeys.cpp src/state/Session.cpp src/state/RecorderProject.cpp src/state/CorrectionSync.cpp src/state/VoicemeeterImport.cpp src/state/UndoHistory.cpp src/state/Scenes.cpp src/state/RoomMeasurements.cpp src/state/DeviceNames.cpp src/state/ChannelClipboard.cpp src/state/Presets.cpp src/state/CorrectionPool.cpp src/state/VacControl.cpp src/state/VacCables.cpp src/state/Install.cpp src/state/Updater.cpp src/state/Autostart.cpp)
 target_include_directories(HydraTests PRIVATE "${CMAKE_SOURCE_DIR}/src" ${HYDRA_SIGNALSMITH_INCLUDES})
 target_compile_definitions(HydraTests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1 NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_definitions(HydraTests PRIVATE JUCE_ASIO=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_LV2=0 JUCE_PLUGINHOST_LADSPA=0)
@@ -227,8 +240,9 @@ endif()
 if(MSVC)
     target_compile_options(HydraTests PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/O2 /Oi /Ot /arch:AVX2 /fp:fast>)
 endif()
-# The tests keep several Engine objects on the stack (several 100 KB each since the EQ has 16 bands): 16 MB stack.
-target_link_options(HydraTests PRIVATE /STACK:16777216)
+# The tests keep several Engine objects on the stack (~2.8 MB each, 26.11.; runVoiceTest has six in one frame). With the
+# Reverb (26.11.) runVoiceTest needed just over 32 MB (0xC00000FD at "eq match"; 34 MB was enough): 64 MB stack.
+target_link_options(HydraTests PRIVATE /STACK:67108864)
 endif()
 
 # Screenshot tool (local only, website screenshots): renders the UI with an example layout offscreen. Not part of the release.
@@ -247,7 +261,7 @@ if(HYDRA_SHOTS AND EXISTS "${CMAKE_SOURCE_DIR}/tools/Shots.cpp")
         rnnoise opus avrt ole32 oleaut32 uuid mmdevapi ws2_32 iphlpapi bcrypt crypt32 HydraRemoteData HydraHeadphoneData PUBLIC juce::juce_recommended_config_flags)
     hydra_use_stems(HydraShots)
     target_compile_options(HydraShots PRIVATE /W3 /permissive- /Zc:__cplusplus /MP /O2 /arch:AVX2 /fp:fast)
-    target_link_options(HydraShots PRIVATE /STACK:16777216)
+    target_link_options(HydraShots PRIVATE /STACK:33554432)
 endif()
 endif()  # NOT HYDRA_PLUGIN_ONLY
 

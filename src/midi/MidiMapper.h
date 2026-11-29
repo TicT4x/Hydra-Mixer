@@ -1,5 +1,6 @@
 #pragma once
 #include "core/Params.h"
+#include "midi/MidiInputHub.h"
 
 namespace hydra
 {
@@ -160,8 +161,9 @@ private:
     std::vector<MidiMapping> mappings;
     std::atomic<Param*> armed { nullptr };
 
-    std::vector<std::unique_ptr<juce::MidiInput>> openInputs;
+    juce::SharedResourcePointer<midi::InputHub> hub;   // opens the devices (shared with instrument channels)
     juce::StringArray enabledInputs;
+    juce::StringArray openedInputs;   // enabled and open as last seen (a newly opened controller is asked for its faders)
     std::unique_ptr<juce::MidiOutput> feedback;
     juce::String feedbackId;
     std::unordered_map<Param*, uint32_t> lastVersions;

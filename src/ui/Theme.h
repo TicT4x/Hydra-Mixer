@@ -82,6 +82,8 @@ inline juce::Colour fxVoice      { 0xffb8f060 };   // Studio Voice
 inline juce::Colour fxSaturation { 0xffff5a3c };
 inline juce::Colour fxMatch      { 0xff5c9dff };   // Match EQ
 inline juce::Colour fxSidechain  { 0xffe6c35a };   // Sidechain EQ
+inline juce::Colour fxReverb     { 0xff9cc2ea };   // Reverb (misty steel blue: air)
+inline juce::Colour fxDeEsser    { 0xfff29ac9 };   // De-Esser (orchid)
 /** Colour of each stem of the Stems effect (vocals, drums, bass, guitar, rest). */
 inline juce::Colour stemColour (int s)
 {

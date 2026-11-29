@@ -52,42 +52,31 @@ MidiMapper::~MidiMapper()
 {
     stopTimer();
     switchOffLeds();
-    for (auto& in : openInputs) in->stop();
-    openInputs.clear();
+    for (auto& name : enabledInputs) hub->removeListener (name, this);
 }
 
 void MidiMapper::setInputEnabled (const juce::String& name, bool enabled)
 {
+    // The devices themselves are opened by the shared midi::InputHub (instrument channels may use them too);
+    // a device plugged in later is opened there as soon as it shows up.
     if (enabled)
     {
-        if (isInputEnabled (name)) return;
-        for (auto& info : juce::MidiInput::getAvailableDevices())
-        {
-            if (info.name != name) continue;
-            if (auto in = juce::MidiInput::openDevice (info.identifier, this))
-            {
-                in->start();
-                openInputs.push_back (std::move (in));
-                enabledInputs.addIfNotAlreadyThere (name);
-                stateRequestAt = juce::Time::getMillisecondCounterHiRes() + 500.0;
-            }
-            return;
-        }
-        enabledInputs.addIfNotAlreadyThere (name); // remember for when it gets plugged in
+        if (enabledInputs.contains (name)) return;
+        enabledInputs.add (name);
+        hub->addListener (name, this);
+        if (hub->isOpen (name)) { openedInputs.addIfNotAlreadyThere (name); stateRequestAt = juce::Time::getMillisecondCounterHiRes() + 500.0; }
     }
     else
     {
         enabledInputs.removeString (name);
-        for (auto it = openInputs.begin(); it != openInputs.end(); ++it)
-            if ((*it)->getName() == name) { (*it)->stop(); openInputs.erase (it); break; }
+        openedInputs.removeString (name);
+        hub->removeListener (name, this);
     }
 }
 
 bool MidiMapper::isInputEnabled (const juce::String& name) const
 {
-    for (auto& in : openInputs)
-        if (in->getName() == name) return true;
-    return false;
+    return enabledInputs.contains (name) && hub->isOpen (name);
 }
 
 void MidiMapper::setFeedbackOutput (const juce::String& name)
@@ -161,16 +150,17 @@ void MidiMapper::requestControllerState()
 {
     // Most controllers cannot be asked where their faders are (they only send when moved). The Akai APC
     // mini answers the introduction message (the one Ableton sends) with the position of all 9 faders.
-    for (auto& in : openInputs)
+    for (auto& name : enabledInputs)
     {
-        const auto model = akaiModelFor (in->getName());
+        if (! hub->isOpen (name)) continue;
+        const auto model = akaiModelFor (name);
         if (model == 0) continue;
         // Same port name on the output side; reuse the feedback output if it is that device.
         std::unique_ptr<juce::MidiOutput> temp;
-        juce::MidiOutput* out = feedback != nullptr && feedbackId == in->getName() ? feedback.get() : nullptr;
+        juce::MidiOutput* out = feedback != nullptr && feedbackId == name ? feedback.get() : nullptr;
         if (out == nullptr)
             for (auto& info : juce::MidiOutput::getAvailableDevices())
-                if (info.name == in->getName()) { temp = juce::MidiOutput::openDevice (info.identifier); out = temp.get(); break; }
+                if (info.name == name) { temp = juce::MidiOutput::openDevice (info.identifier); out = temp.get(); break; }
         if (out == nullptr) continue;
 
         const juce::uint8 mode = model == kApcMiniMk1 ? 0x41 : 0x00;   // mk1: Ableton Live mode, mk2: no modes
@@ -544,23 +534,22 @@ void MidiMapper::sendFeedback (MidiMapping& m, bool force)
 
 void MidiMapper::timerCallback()
 {
-    // Re-open enabled devices that were plugged in later.
+    // Devices plugged in later are opened by the hub; ask a newly opened controller where its faders are.
     static int hotplugTick = 0;
     if (++hotplugTick >= 60)
     {
         hotplugTick = 0;
-        for (auto& name : juce::StringArray (enabledInputs))
-            if (! isInputEnabled (name))
+        for (auto& name : enabledInputs)
+        {
+            const bool open = hub->isOpen (name);
+            if (open && ! openedInputs.contains (name))
             {
-                for (auto& info : juce::MidiInput::getAvailableDevices())
-                    if (info.name == name)
-                        if (auto in = juce::MidiInput::openDevice (info.identifier, this))
-                        {
-                            in->start();
-                            openInputs.push_back (std::move (in));
-                            stateRequestAt = juce::Time::getMillisecondCounterHiRes() + 500.0;
-                        }
+                openedInputs.add (name);
+                stateRequestAt = juce::Time::getMillisecondCounterHiRes() + 500.0;
             }
+            else if (! open)
+                openedInputs.removeString (name);
+        }
         if (feedback == nullptr && feedbackId.isNotEmpty())
             setFeedbackOutput (feedbackId);
     }

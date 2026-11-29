@@ -574,6 +574,13 @@ void DevicePicker::buildModel()
             if (! appNames.contains (exe, true)) d.detail = "not playing right now";
             apps.devices.push_back (std::move (d));
         }
+        {   // Hydra's own browser of the YouTube widget (dashboards): always offered
+            Device d;
+            d.name = "YouTube (dashboard)";
+            d.stream = IoTarget::apps ({ kYouTubeApp });
+            d.detail = youTubeProcessId().load() != 0 ? "the YouTube widget of the dashboards" : "the YouTube widget of the dashboards (not open now)";
+            apps.devices.push_back (std::move (d));
+        }
         categories.push_back (std::move (apps));
     }
 
@@ -600,6 +607,40 @@ void DevicePicker::buildModel()
         add (std::move (cat), showEverything);
     }
 
+
+    //--- MIDI: an instrument channel (e-drums, keyboard) played by an instrument plugin in the effect chain.
+    if (isInput)
+    {
+        Category cat;
+        cat.section = "Instrument";
+        cat.name = "MIDI";
+        cat.hint = "Plays an instrument plugin (e.g. a drum sampler) with the notes of a MIDI device: an e-drum kit, a keyboard. "
+                   "Add the instrument with + in this channel's effect chain; the channel's effects and fader come after it.";
+        cat.empty = "No MIDI device found. Plug it in (USB) and press Refresh.";
+        auto names = Engine::midiInputNames();
+        if (cur.kind == IoTarget::Kind::Midi) names.addIfNotAlreadyThere (cur.deviceName);
+        for (auto& name : names)
+        {
+            Device d;
+            d.name = name;
+            d.stream.kind = IoTarget::Kind::Midi; d.stream.deviceName = name;
+            if (! Engine::midiInputNames().contains (name)) d.detail = "not connected";
+            auto opt = [&] (int ch, juce::String text, juce::String detail)
+            {
+                Option o;
+                o.text = std::move (text);
+                o.detail = std::move (detail);
+                o.target = d.stream;
+                o.target.channel = ch;
+                d.options.push_back (o);
+            };
+            opt (0, "All MIDI channels", "everything the device sends");
+            for (int ch = 1; ch <= 16; ++ch)
+                opt (ch, "Channel " + juce::String (ch), ch == 10 ? "drums (General MIDI)" : juce::String());
+            cat.devices.push_back (std::move (d));
+        }
+        categories.push_back (std::move (cat));
+    }
 
     //--- Network (Hydra Link): streams this computer hears / Hydras it can send to.
     {
@@ -728,6 +769,7 @@ juce::String DevicePicker::usedBy (const IoTarget& t, bool exact) const
     if (t.kind == IoTarget::Kind::None) return {};
     auto overlaps = [] (const IoTarget& a, const IoTarget& b)
     {
+        if (a.kind == IoTarget::Kind::Midi) return a.channel == 0 || b.channel == 0 || a.channel == b.channel;
         const int a0 = a.channel, a1 = a.mono ? a.channel : a.channel + 1;
         const int b0 = b.channel, b1 = b.mono ? b.channel : b.channel + 1;
         return a0 <= b1 && b0 <= a1;
@@ -926,7 +968,7 @@ void DevicePicker::showLists()
         for (size_t oi = 0; oi < d.options.size(); ++oi)
         {
             auto& o = d.options[oi];
-            if (d.options.size() > 3 && o.enabled)
+            if (d.options.size() > 3 && o.enabled && d.stream.kind != IoTarget::Kind::Midi)
             {
                 if (! o.target.mono && ! stereoHeader) { rows.push_back ({ "Stereo pairs", {}, true }); stereoHeader = true; }
                 if (o.target.mono && ! monoHeader)     { rows.push_back ({ "Mono channels", {}, true }); monoHeader = true; }

@@ -38,9 +38,10 @@ private:
     utility took the place (and value) of the former phase block: session files with builtin="phase" load as utility.
     correction is shown as "Speaker Correction" (room + speakers), headphone = "Headphone Correction" (id "hpcorr").
     voice = "Studio Voice" (one knob for a whole vocal chain, core/VoiceFx.h), saturation. (The Match EQ block of 13.11. is part of the EQ since 14.11.)
-    sidechain = "Sidechain EQ" (core/SidechainEq.h, id "sidechain"): another channel turns this one down where it is loud. */
+    sidechain = "Sidechain EQ" (core/SidechainEq.h, id "sidechain"): another channel turns this one down where it is loud.
+    reverb = "Reverb" (core/Reverb.h, 26.11.), deesser = "De-Esser" (core/DeEsser.h, 27.11.). */
 enum class Fx : int { plugin = -1, denoiser = 0, eq, gate, comp, correction, limiter, utility, stems, transpose, headphone,
-                      voice, saturation, sidechain, numBuiltins };
+                      voice, saturation, sidechain, reverb, deesser, numBuiltins };
 constexpr int kFxInstances = 4;
 static_assert ((int) Fx::numBuiltins * kFxInstances <= 64, "PluginChain::builtinMask has 64 bits");
 
@@ -57,6 +58,8 @@ struct PluginSlot
     std::unique_ptr<juce::AudioPluginInstance> instance;
     juce::PluginDescription description;
     std::atomic<bool> bypassed { false };
+    bool takesMidi = false;    // the plugin accepts MIDI (instruments): gets the channel's MIDI input
+    bool instrument = false;   // makes its own sound (no audio input): the channel's source is MIDI
     std::atomic<uint64_t> dspTicks { 0 };               // processing time while profiling (DSP view)
     std::unique_ptr<juce::DocumentWindow> editorWindow; // UI only
 };
@@ -86,6 +89,18 @@ public:
         return true;
     }
 
+    /** Audio thread. Calls fn (Fx, instance) for each built-in effect in chain order, plugins are skipped.
+        False if the chain is being edited. */
+    template <typename BuiltinFn>
+    bool forEachBuiltin (BuiltinFn&& fn) const noexcept
+    {
+        const juce::SpinLock::ScopedTryLockType tl (lock);
+        if (! tl.isLocked()) return false;
+        for (auto& s : slots)
+            if (! s->isPlugin()) fn (s->builtin, s->fxInstance);
+        return true;
+    }
+
     // Message thread
     /** Adds a plugin at index (-1 = at the end). */
     void add (std::unique_ptr<juce::AudioPluginInstance> p, const juce::PluginDescription& d, int index = -1);
@@ -96,6 +111,18 @@ public:
     bool hasBuiltin (Fx f, int k) const noexcept { return ((builtinMask.load (std::memory_order_relaxed) >> ((int) f * kFxInstances + k)) & 1u) != 0; }
     int indexOf (Fx, int k) const noexcept;
     int numPlugins() const noexcept;
+    /** An instrument plugin (no audio input, played with MIDI) is in the chain (any thread). */
+    bool hasInstrument() const noexcept { return instrumentIn.load (std::memory_order_relaxed); }
+    /** Audio thread: MIDI for this block (sample offsets 0..n-1); plugins that take MIDI get it in process().
+        The caller fills it before process() and clears it afterwards. Room for a few hundred events, never grows
+        on the audio thread (addMidi drops what does not fit). */
+    void addMidi (const juce::uint8* data, int size, int sampleOffset) noexcept
+    {
+        if (midiIn.data.size() + size + 8 > kMidiBytes) return;
+        midiIn.addEvent (data, size, sampleOffset);
+    }
+    void clearMidi() noexcept { midiIn.clear(); }
+    static constexpr int kMidiBytes = 8192;   // reserved for the MIDI of one block
     void remove (int index);
     void move (int from, int to);
     void clear();
@@ -124,6 +151,8 @@ private:
 
     juce::SpinLock lock;
     std::atomic<uint64_t> builtinMask { 0 };
+    std::atomic<bool> instrumentIn { false };
+    juce::MidiBuffer midiIn;   // this block's MIDI input (addMidi)
     std::atomic<uint32_t> version { 0 };
     std::vector<std::unique_ptr<PluginSlot>> slots;
     juce::AudioBuffer<float> work;

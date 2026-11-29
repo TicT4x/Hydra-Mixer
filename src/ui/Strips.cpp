@@ -206,6 +206,12 @@ std::vector<Chip::Status> statusFor (const Engine& engine, const IoTarget& t, bo
             }
             break;
         case State::offline:
+            if (t.kind == IoTarget::Kind::Midi)
+            {
+                out.push_back ({ Chip::Marker::offline, "Offline: the MIDI device " + t.deviceName + " is not connected.\n"
+                                                        "Hydra connects it as soon as it is plugged in." });
+                break;
+            }
             out.push_back ({ Chip::Marker::offline,
                              "Offline: " + name + " is not running."
                                  + (h.error.isNotEmpty() ? "\n" + h.error : juce::String())
@@ -502,7 +508,13 @@ void InputStripView::updateMeters (float dt)
 {
     meter.update (dt);
     if ((++statusTick & 15) == 0)
-        source.setStatus (statusFor (ctx.engine, strip.source, true));
+    {
+        auto st = statusFor (ctx.engine, strip.source, true);
+        if (strip.source.kind == IoTarget::Kind::Midi && ! strip.plugins.hasInstrument() && ! demoMode)
+            st.push_back ({ Chip::Marker::attention, "No instrument yet: the MIDI of " + strip.source.deviceName + " has nothing to play.\n"
+                                                     "Add an instrument plugin (e.g. a drum sampler) with + in this channel's effect chain." });
+        source.setStatus (std::move (st));
+    }
 }
 
 void InputStripView::paint (juce::Graphics& g)

@@ -18,28 +18,45 @@ void normalise (Curve&);
     1/3-octave band levels, 160 Hz .. 8 kHz from the standard, the ends extrapolated), normalised. */
 Curve speechReference();
 
+/** speechReference with a low end that follows the voice (26.11., user: "my mic has little low end, Learn my mic does
+    not boost it"). The standard spectrum is a mean of men and women measured at 1 m: below 160 Hz it falls 4 dB per
+    third, so a deep voice through a thin microphone still looked "right". A voice has its energy down to its
+    fundamental (Byrne et al. 1994: men's spectrum level flat from 100 to 160 Hz, women's falling steeply below
+    160 Hz): below 250 Hz the reference here falls only 1 dB per third down to lowPitchHz, the low end of the voice's
+    pitch range (Analyzer::pitchHz (0.1)), then 10 dB per third (nothing of the voice is there). lowPitchHz <= 0 (not
+    known, mics learned before 26.11.): speechReference(). */
+Curve voiceReference (double lowPitchHz);
+
 /** Collects the long-term spectrum of a signal (mono), only of the frames where something plays: frames more than
-    12 dB above the quiet ones (the noise floor) and above -60 dBFS. FFT 4096, Hann, half overlap. */
+    12 dB above the quiet ones (the noise floor) and above -60 dBFS. FFT 4096, Hann, half overlap. Also the pitch of
+    the voiced frames (normalised autocorrelation, 60..400 Hz). */
 class Analyzer
 {
 public:
-    /** maxSeconds: frames kept (later ones are ignored); a song needs more than a voice. */
-    void reset (double sampleRate, double maxSeconds = 85.0);
+    /** maxSeconds: frames kept (later ones are ignored); a song needs more than a voice. trackPitch: also find the
+        pitch of every frame (pitchHz; costs about as much as the spectrum). */
+    void reset (double sampleRate, double maxSeconds = 85.0, bool trackPitch = false);
     void feed (const float* x, int n);
     /** Seconds of the signal heard / of it that counted (above the noise). */
     double totalSeconds() const noexcept;
     double activeSeconds() const;
     /** The normalised spectrum of the active frames; false if there are fewer than minSeconds of them. */
     bool result (Curve& out, double minSeconds = 3.0) const;
+    /** Pitch (Hz) of the active frames that are voiced: below it lie this fraction of them (0.5 = the median, 0.1 = the
+        low end of the voice's range); 0 if fewer than 1 s of them were voiced. */
+    double pitchHz (double fraction = 0.5) const;
 
 private:
-    struct Frame { float levelDb; Curve db; };
+    struct Frame { float levelDb; Curve db; float f0 = 0.0f; };   // f0 0 = not voiced
+    float framePitch (const float* x) const;   // kSize samples -> Hz or 0
     double sr = 48000.0;
     std::vector<float> pending, window, fftData;
     std::vector<Frame> frames;
     std::unique_ptr<juce::dsp::FFT> fft;
     long long samples = 0;
     size_t maxFrames = 2000;
+    bool pitch = false;
+    mutable std::vector<float> dec;          // framePitch: the decimated frame
     float levelAt (double fraction) const;   // frame level below which this fraction of the frames lie
     float noiseDb() const;
     float gateDb() const;
@@ -51,10 +68,15 @@ private:
 struct FitLimits
 {
     double lowHz = 70.0, highHz = 14000.0;   // outside: no correction
-    double bassHz = 250.0, bassDb = 4.0;     // below bassHz at most +-bassDb
+    double bassHz = 250.0, bassDb = 4.0;     // below bassHz cuts at most bassDb
     double bassSlackDb = 3.0;                // below bassHz up to this much more bass than the reference is left alone (14.11.:
                                              // the speech reference is a far-field average with little bass; close mics have
                                              // more, and cutting all of it toward the reference sounded thin)
+    double bassBoostDb = 4.0;                // below bassHz boosts at most this (cuts at most bassDb)
+    double bassNeedDb = 0.0;                 // below bassHz a lack of bass smaller than this is left alone, from twice
+                                             // this on it is corrected in full (soft in between; 26.11.: bass only where
+                                             // it is missing)
+    double bassBoostStrength = -1.0;         // below bassHz boosts at this strength instead (-1 = the fit's strength)
     double boostDb = 6.0, cutDb = 9.0;
     double smoothOct = 0.0;                  // the wanted curve is averaged over this many octaves (0 = as measured)
     double taperOct = 0.0;                   // the correction fades in over this many octaves inside lowHz / highHz

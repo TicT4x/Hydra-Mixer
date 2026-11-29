@@ -50,9 +50,29 @@ Curve speechReference()
     return c;
 }
 
-//==============================================================================
-void Analyzer::reset (double sampleRate, double maxSeconds)
+Curve voiceReference (double lowPitchHz)
 {
+    auto c = speechReference();
+    if (lowPitchHz <= 0.0) return c;
+    constexpr int top = 7;                       // 252 Hz: from here up the standard spectrum
+    // Checked against Byrne et al. 1994 (spectrum levels -> third-octave band levels, normalised like here): men
+    // (median pitch ~110 Hz, low end ~90) 160 / 125 / 100 Hz about -0.3 / +0.6 / -0.8 dB, this curve +1 / 0 / -1;
+    // women (~210 / ~175 Hz) 125 Hz about 13 dB below 160 Hz, this curve 11 dB.
+    const double floorHz = juce::jlimit (50.0, 350.0, lowPitchHz);
+    for (int i = top - 1; i >= 0; --i)
+    {
+        const double f = bandFreq (i);
+        double v = c[(size_t) top] - 1.0 * (top - i);                        // the voice's own range: 1 dB per third
+        if (f < floorHz) v -= 30.0 * std::log2 (floorHz / f);                // below its fundamental: 10 dB per third
+        c[(size_t) i] = (float) v;
+    }
+    return c;   // still normalised: only bands below 300 Hz changed
+}
+
+//==============================================================================
+void Analyzer::reset (double sampleRate, double maxSeconds, bool trackPitch)
+{
+    pitch = trackPitch;
     sr = sampleRate;
     maxFrames = (size_t) juce::jmax (16.0, maxSeconds * sr / kHop);
     pending.clear();
@@ -92,6 +112,7 @@ void Analyzer::feed (const float* x, int n)
             }
             fr.db[(size_t) b] = (float) (10.0 * std::log10 (p + 1.0e-20));
         }
+        if (pitch && frames.size() < maxFrames) fr.f0 = framePitch (f);
         if (frames.size() < maxFrames) frames.push_back (fr);
         used += kHop;
     }
@@ -146,6 +167,69 @@ bool Analyzer::result (Curve& out, double minSeconds) const
     return true;
 }
 
+float Analyzer::framePitch (const float* x) const
+{
+    // Decimated to about 12 kHz (box average, enough for 60..400 Hz), then the normalised autocorrelation. The
+    // shortest lag that comes close to the best one wins (the best one can be a multiple of the period).
+    const int d = juce::jmax (1, juce::roundToInt (sr / 12000.0));
+    const int n = kSize / d;
+    const double srD = sr / d;
+    dec.resize ((size_t) n);
+    double mean = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        float s = 0.0f;
+        for (int k = 0; k < d; ++k) s += x[i * d + k];
+        dec[(size_t) i] = s / (float) d;
+        mean += dec[(size_t) i];
+    }
+    mean /= n;
+    for (auto& v : dec) v -= (float) mean;
+    const int minLag = juce::jmax (2, (int) std::floor (srD / 400.0)), maxLag = (int) std::ceil (srD / 60.0);
+    // 30 ms in the middle of the frame (+ the lag): short enough that a gliding pitch stays the same within it.
+    const int w = juce::jmin (n - maxLag - 1, juce::roundToInt (0.03 * srD));
+    if (w < maxLag) return 0.0f;
+    const float* x0 = dec.data() + (n - w - maxLag - 1) / 2;
+    std::vector<double> r ((size_t) maxLag + 2, 0.0);
+    double e0 = 0.0;
+    for (int i = 0; i < w; ++i) e0 += (double) x0[i] * x0[i];
+    if (e0 <= 1.0e-12) return 0.0f;
+    double best = 0.0;
+    for (int lag = minLag - 1; lag <= maxLag + 1; ++lag)
+    {
+        double xy = 0.0, e1 = 0.0;
+        for (int i = 0; i < w; ++i)
+        {
+            const double b = x0[i + lag];
+            xy += (double) x0[i] * b;
+            e1 += b * b;
+        }
+        r[(size_t) lag] = e1 > 1.0e-12 ? xy / std::sqrt (e0 * e1) : 0.0;
+        if (lag >= minLag && lag <= maxLag) best = juce::jmax (best, r[(size_t) lag]);
+    }
+    if (best < 0.45) return 0.0f;   // not voiced (noise, fricatives, pauses); 0.45 = Praat's voicing threshold
+    for (int lag = minLag; lag <= maxLag; ++lag)
+    {
+        const double a = r[(size_t) lag - 1], b = r[(size_t) lag], c = r[(size_t) lag + 1];
+        if (b < 0.85 * best || b < a || b < c) continue;
+        const double den = a - 2.0 * b + c;
+        const double off = std::abs (den) > 1.0e-12 ? juce::jlimit (-0.5, 0.5, 0.5 * (a - c) / den) : 0.0;
+        return (float) (srD / (lag + off));
+    }
+    return 0.0f;
+}
+
+double Analyzer::pitchHz (double fraction) const
+{
+    const float gate = gateDb();
+    std::vector<float> f0;
+    for (auto& f : frames) if (f.levelDb > gate && f.f0 > 0.0f) f0.push_back (f.f0);
+    if (f0.size() * (size_t) kHop < (size_t) sr) return 0.0;   // less than 1 s voiced
+    const auto k = (size_t) juce::jlimit (0.0, (double) f0.size() - 1.0, fraction * (double) f0.size());
+    std::nth_element (f0.begin(), f0.begin() + (long) k, f0.end());
+    return f0[k];
+}
+
 //==============================================================================
 double curveAt (const Curve& c, double f) { return at (c, f); }
 
@@ -156,8 +240,10 @@ double wantedDb (const Curve& from, const Curve& to, double f, float strength, c
     {
         double d = at (to, ff) - at (from, ff);
         if (ff < lim.bassHz && d < 0.0) d = juce::jmin (0.0, d + lim.bassSlackDb);
-        d *= s;
-        return ff < lim.bassHz ? juce::jlimit (-lim.bassDb, lim.bassDb, d) : juce::jlimit (-lim.cutDb, lim.boostDb, d);
+        const bool bassBoost = ff < lim.bassHz && d > 0.0;
+        if (bassBoost && d < 2.0 * lim.bassNeedDb) d = juce::jmax (0.0, 2.0 * (d - lim.bassNeedDb));
+        d *= bassBoost && lim.bassBoostStrength >= 0.0 ? juce::jlimit (0.0, 1.0, lim.bassBoostStrength) : s;
+        return ff < lim.bassHz ? juce::jlimit (-lim.bassDb, lim.bassBoostDb, d) : juce::jlimit (-lim.cutDb, lim.boostDb, d);
     };
     // The range: nothing outside; inside the correction fades in over taperOct (0 = a hard edge).
     double w = 1.0;

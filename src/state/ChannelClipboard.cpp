@@ -456,4 +456,86 @@ void deleteBlock (Engine& e, int ch, int slotIndex)
     if (s->isPlugin()) chain.remove (slotIndex);
     else               e.removeBuiltin (ch, s->builtin, s->fxInstance);
 }
+
+//==============================================================================
+Removed removeBlocks (Engine& e, int ch, std::vector<int> slots)
+{
+    const auto& chain = chainOf (e, ch);
+    std::sort (slots.begin(), slots.end());
+    slots.erase (std::unique (slots.begin(), slots.end()), slots.end());
+    slots.erase (std::remove_if (slots.begin(), slots.end(), [&] (int i) { return chain.getSlot (i) == nullptr; }), slots.end());
+    Removed r;
+    if (slots.empty()) return r;
+    r.clip = copyBlocks (e, ch, slots);
+    r.places = slots;
+    for (auto it = slots.rbegin(); it != slots.rend(); ++it) deleteBlock (e, ch, *it);
+    e.sendChangeMessage();
+    return r;
+}
+
+int restoreBlocks (Engine& e, int ch, Removed& r)
+{
+    auto* c = r.clip != nullptr ? r.clip->getChildByName ("CHAIN") : nullptr;
+    if (c == nullptr) return 0;
+    auto& chain = e.chainFor (ch);
+    const auto prefix = prefixOf (ch);
+    int j = 0, done = 0;
+    for (auto* slot : c->getChildWithTagNameIterator ("SLOT"))
+    {
+        if (j >= (int) r.places.size()) break;
+        int& place = r.places[(size_t) j++];
+        const int at = juce::jlimit (0, chain.size(), place);
+        if (! slot->hasAttribute ("builtin"))
+        {
+            place = chain.insertPluginFromXml (*slot, e.pluginHost, at) ? at : -1;
+            if (place >= 0) ++done;
+            continue;
+        }
+        const auto f = fxFromId (slot->getStringAttribute ("builtin"));
+        const int k = slot->getIntAttribute ("instance", 0);
+        if (f == Fx::plugin || chain.hasBuiltin (f, k) || e.fxOnParam (ch, f, k) == nullptr) { place = -1; continue; }
+        auto& fx = e.fxOf (ch);
+        if (f == Fx::denoiser) e.prepareDenoiser (fx.denoisers[(size_t) k]);
+        if (f == Fx::stems) e.prepareStems (fx);
+        if (f == Fx::transpose) e.prepareTranspose (fx);
+        for (auto* p : e.fxParams (ch, f, k)) p->reset();
+        applyFxData (e, ch, f, k, slot);
+        const auto part = Engine::fxPart (f, k);
+        for (auto* x : r.clip->getChildWithTagNameIterator ("P"))
+        {
+            const auto id = x->getStringAttribute ("id");
+            if (id == part || id.startsWith (part + "."))
+                if (auto* p = e.params.find (prefix + id); p != nullptr && p->persistent)
+                    p->set ((float) x->getDoubleAttribute ("v", p->get()));
+        }
+        chain.addBuiltin (f, k, at);
+        place = at;
+        ++done;
+    }
+    e.sendChangeMessage();
+    return done;
+}
+
+void removeAgain (Engine& e, int ch, Removed& r)
+{
+    auto* c = r.clip != nullptr ? r.clip->getChildByName ("CHAIN") : nullptr;
+    if (c == nullptr) return;
+    const auto& chain = chainOf (e, ch);
+    std::vector<int> now;
+    int j = 0;
+    for (auto* slot : c->getChildWithTagNameIterator ("SLOT"))
+    {
+        if (j >= (int) r.places.size()) break;
+        const int place = r.places[(size_t) j++];
+        if (! slot->hasAttribute ("builtin"))
+        {
+            // The plugin restored there (unless the chain was changed in between).
+            if (auto* s = chain.getSlot (place); s != nullptr && s->isPlugin()) now.push_back (place);
+            continue;
+        }
+        const int i = chain.indexOf (fxFromId (slot->getStringAttribute ("builtin")), slot->getIntAttribute ("instance", 0));
+        if (i >= 0) now.push_back (i);
+    }
+    r = removeBlocks (e, ch, now);
+}
 } // namespace hydra::clip

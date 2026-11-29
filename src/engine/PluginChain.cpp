@@ -82,9 +82,9 @@ std::unique_ptr<juce::AudioPluginInstance> PluginHost::create (const juce::Plugi
 namespace
 {
 const char* const kFxIds[]   = { "denoiser", "eq", "gate", "comp", "correction", "limiter", "utility", "stems", "transpose", "hpcorr",
-                               "voice", "saturation", "sidechain" };
+                               "voice", "saturation", "sidechain", "reverb", "deesser" };
 const char* const kFxNames[] = { "Denoiser", "Equalizer", "Gate", "Compressor", "Speaker Correction", "Limiter", "Utility", "Stem Separator", "Transpose",
-                               "Headphone Correction", "Studio Voice", "Saturation", "Sidechain EQ" };
+                               "Headphone Correction", "Studio Voice", "Saturation", "Sidechain EQ", "Reverb", "De-Esser" };
 } // namespace
 
 juce::String fxId (Fx f)   { return f == Fx::plugin ? juce::String ("plugin") : juce::String (kFxIds[(int) f]); }
@@ -102,9 +102,14 @@ Fx fxFromId (const juce::String& id)
 void PluginChain::changed() noexcept
 {
     uint64_t mask = 0;
+    bool instrument = false;
     for (auto& s : slots)
+    {
         if (! s->isPlugin()) mask |= (uint64_t) 1 << ((int) s->builtin * kFxInstances + s->fxInstance);
+        else instrument |= s->instrument;
+    }
     builtinMask.store (mask, std::memory_order_relaxed);
+    instrumentIn.store (instrument, std::memory_order_relaxed);
     version.fetch_add (1, std::memory_order_relaxed);
 }
 
@@ -124,14 +129,26 @@ int PluginChain::numPlugins() const noexcept
 
 void PluginChain::preparePlugin (juce::AudioPluginInstance& p)
 {
-    // Prefer a plain stereo in / stereo out layout, disable sidechains.
+    // Prefer a plain stereo in / stereo out layout, disable sidechains. Instruments (no audio input, e.g. a drum
+    // sampler with many outputs): no input, only the main stereo output (the mix of all their outputs).
+    const bool instrument = p.getPluginDescription().isInstrument || p.getBusCount (true) == 0;
     juce::AudioProcessor::BusesLayout stereo;
-    stereo.inputBuses.add (juce::AudioChannelSet::stereo());
-    stereo.outputBuses.add (juce::AudioChannelSet::stereo());
-    for (int i = 1; i < p.getBusCount (true); ++i)  stereo.inputBuses.add (juce::AudioChannelSet::disabled());
-    for (int i = 1; i < p.getBusCount (false); ++i) stereo.outputBuses.add (juce::AudioChannelSet::disabled());
+    for (int i = 0; i < p.getBusCount (true); ++i)
+        stereo.inputBuses.add (i == 0 && ! instrument ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::disabled());
+    for (int i = 0; i < p.getBusCount (false); ++i)
+        stereo.outputBuses.add (i == 0 ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::disabled());
     if (p.checkBusesLayoutSupported (stereo))
         p.setBusesLayout (stereo);
+    else if (instrument)
+    {
+        // Some instruments want their extra outputs on; then at least the main one is stereo.
+        auto layout = p.getBusesLayout();
+        if (! layout.outputBuses.isEmpty())
+        {
+            layout.outputBuses.getReference (0) = juce::AudioChannelSet::stereo();
+            if (p.checkBusesLayoutSupported (layout)) p.setBusesLayout (layout);
+        }
+    }
 
     p.setNonRealtime (false);
     p.setProcessingPrecision (juce::AudioProcessor::singlePrecision);
@@ -154,7 +171,8 @@ void PluginChain::prepare (double sampleRate, int maxBlock)
     }
 
     work.setSize (juce::jmax (8, maxCh), maxBlock, false, true, false);
-    midi.ensureSize (256);
+    midi.ensureSize ((size_t) kMidiBytes);
+    midiIn.ensureSize ((size_t) kMidiBytes);
     prepared = true;
 }
 
@@ -180,7 +198,9 @@ void PluginChain::processPlugin (PluginSlot& s, float* l, float* r, int n, bool 
         return; // layout changed behind our back; skip rather than allocate
 
     juce::AudioBuffer<float> buf (work.getArrayOfWritePointers(), chans, n);
-    if (ins == 1)
+    if (ins == 0)
+        buf.clear();   // an instrument: makes the sound itself (whatever came before it in the chain is replaced)
+    else if (ins == 1)
     {
         float* d = buf.getWritePointer (0);
         for (int i = 0; i < n; ++i) d[i] = 0.5f * (l[i] + r[i]);
@@ -194,6 +214,8 @@ void PluginChain::processPlugin (PluginSlot& s, float* l, float* r, int n, bool 
         buf.clear (c, 0, n);
 
     midi.clear();
+    if (s.takesMidi && ! midiIn.isEmpty() && midiIn.data.size() <= kMidiBytes)
+        midi.addEvents (midiIn, 0, n, 0);
     const auto t0 = timed ? juce::Time::getHighResolutionTicks() : 0;
     p.processBlock (buf, midi);
     if (timed)
@@ -210,6 +232,8 @@ void PluginChain::add (std::unique_ptr<juce::AudioPluginInstance> p, const juce:
     preparePlugin (*p);
     slot->instance = std::move (p);
     slot->description = d;
+    slot->takesMidi = slot->instance->acceptsMidi() || d.isInstrument;
+    slot->instrument = d.isInstrument || slot->instance->getTotalNumInputChannels() == 0;
 
     const int chans = juce::jmax (8, slot->instance->getTotalNumInputChannels(), slot->instance->getTotalNumOutputChannels());
     juce::AudioBuffer<float> bigger;

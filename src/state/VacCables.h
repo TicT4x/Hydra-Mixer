@@ -59,8 +59,10 @@ public:
         the cable follow the new name. */
     void rename (int cable, const juce::String& name, DeviceNamer&, Done done = {});
 
-    /** VAC cable number a source / output uses (1..256), 0 if none. */
+    /** VAC cable number a source / output uses (1..256), 0 if none. input: the target is a channel's source (records
+        the recording side, a loopback the playback side), else a bus output; without it any side matches. */
     int cableOf (const IoTarget&) const;
+    int cableOf (const IoTarget&, bool input) const;
     /** Which way Hydra uses cable k: 1 = an input records it, 2 = a bus plays into it (3 = both, 0 = unused). */
     int usedSides (int cable) const;
     /** Channels of Hydra on cable k ("In 3 Chrome", "B1"). */
@@ -101,6 +103,7 @@ private:
 
     Engine& engine;
     std::vector<DeviceRename>& renames;
+    int cableOnSide (const IoTarget&, int side) const;   // side: 0 playback, 1 recording, -1 either
     vac::Info state;
     std::vector<vac::Endpoint> eps;
     std::map<juce::String, int> notStreaming;   // hidden own side: ticks its stream has not run over Kernel Streaming

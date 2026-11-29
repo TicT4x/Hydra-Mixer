@@ -10,6 +10,8 @@
 #include <audioclientactivationparams.h>
 #include <audiopolicy.h>
 #include <tlhelp32.h>
+#include <mutex>
+#include <algorithm>
 
 namespace hydra
 {
@@ -26,7 +28,7 @@ juce::String IoTarget::describe() const
         case Kind::App:
         {
             juce::StringArray shown;
-            for (auto& exe : appNames()) shown.add (exe.endsWithIgnoreCase (".exe") ? exe.dropLastCharacters (4) : exe);
+            for (auto& exe : appNames()) shown.add (exe == kYouTubeApp ? juce::String ("YouTube (dashboard)") : exe.endsWithIgnoreCase (".exe") ? exe.dropLastCharacters (4) : exe);
             return (shown.size() > 1 ? "Apps: " : "App: ") + shown.joinIntoString (" + ");
         }
         case Kind::Network:
@@ -39,10 +41,61 @@ juce::String IoTarget::describe() const
             const auto s = net::Source::parse (deviceName);
             return "Network: " + s.stream + " from " + s.sender;
         }
+        case Kind::Midi:     return "MIDI: " + deviceName + (channel > 0 ? " (ch " + juce::String (channel) + ")" : juce::String());
         case Kind::None:
         default:             return "- none -";
     }
 }
+
+std::atomic<uint32_t>& youTubeProcessId() { static std::atomic<uint32_t> pid { 0 }; return pid; }
+
+namespace
+{
+/** Input "YouTube (dashboard)": the PCM that Hydra's Edge sends from its page (youTubeFeed). 48 kHz stereo, in
+    batches of 1024 frames (~21 ms) over the DevTools pipe; its clock is Edge's, bound to the master like any
+    secondary device. Idle while nothing arrives (Edge not running). */
+class YouTubeFeedInput final : public AsyncInput
+{
+public:
+    bool open (double engRate, int engBlock)
+    {
+        preferStable = true;
+        jitterFloor = 48000.0 * 0.012;   // the pipe delivers in bursts
+        minWindowSeconds = 0.5;
+        setup (48000.0, 1024, 2, engRate, engBlock);
+        idle = true;
+        return true;
+    }
+    void start() override { std::lock_guard<std::mutex> l (lock()); feeds().push_back (this); }
+    void stop() override
+    {
+        std::lock_guard<std::mutex> l (lock());
+        auto& f = feeds();
+        f.erase (std::remove (f.begin(), f.end(), this), f.end());
+    }
+    ~YouTubeFeedInput() override { stop(); }
+    void poll() override { idle = juce::Time::getMillisecondCounterHiRes() - lastData.load() > 600.0; }
+
+    static void feed (const float* data, int frames)
+    {
+        std::lock_guard<std::mutex> l (lock());
+        for (auto* f : feeds())
+        {
+            f->produceInterleaved (data, 2, frames);
+            f->deviceCallbacks.fetch_add (1, std::memory_order_relaxed);
+            f->lastData = juce::Time::getMillisecondCounterHiRes();
+            f->idle = false;
+        }
+    }
+
+private:
+    std::atomic<double> lastData { -1.0e9 };
+    static std::mutex& lock() { static std::mutex m; return m; }
+    static std::vector<YouTubeFeedInput*>& feeds() { static std::vector<YouTubeFeedInput*> f; return f; }
+};
+} // namespace
+
+void youTubeFeed (const float* interleavedStereo, int frames) { YouTubeFeedInput::feed (interleavedStereo, frames); }
 
 juce::StringArray IoTarget::appNames() const
 {
@@ -81,7 +134,7 @@ IoTarget IoTarget::fromXml (const juce::XmlElement* e)
 {
     IoTarget t;
     if (e == nullptr) return t;
-    t.kind = (Kind) juce::jlimit (0, (int) Kind::Network, e->getIntAttribute ("kind"));
+    t.kind = (Kind) juce::jlimit (0, (int) Kind::Midi, e->getIntAttribute ("kind"));
     t.typeName = e->getStringAttribute ("type");
     t.deviceName = e->getStringAttribute ("device");
     t.channel = e->getIntAttribute ("channel");
@@ -652,13 +705,15 @@ juce::String exeNameOf (DWORD pid)
     so INCLUDE_TARGET_PROCESS_TREE also captures its child/renderer processes. */
 DWORD findRootProcess (const juce::String& exe)
 {
+    const DWORD youTube = youTubeProcessId().load();
+    if (exe == kYouTubeApp) return youTube;
     HANDLE snap = CreateToolhelp32Snapshot (TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
     std::vector<std::pair<DWORD, DWORD>> matches; // pid, parent
     juce::Array<DWORD> all;
     PROCESSENTRY32W pe { sizeof (pe) };
     for (BOOL ok = Process32FirstW (snap, &pe); ok; ok = Process32NextW (snap, &pe))
-        if (juce::String (pe.szExeFile).equalsIgnoreCase (exe))
+        if (juce::String (pe.szExeFile).equalsIgnoreCase (exe) && (pe.th32ProcessID != youTube || youTube == 0))
             matches.push_back ({ pe.th32ProcessID, pe.th32ParentProcessID });
     CloseHandle (snap);
     for (auto& [pid, parent] : matches)
@@ -928,6 +983,13 @@ std::shared_ptr<AsyncInput> openAsyncInput (const IoTarget& t, juce::OwnedArray<
         return s;
     }
 
+    if (t.kind == IoTarget::Kind::App && t.appNames() == juce::StringArray ({ kYouTubeApp }))
+    {
+        auto s = std::make_shared<YouTubeFeedInput>();
+        s->open (engineRate, engineBlock);
+        s->target = t;
+        return s;
+    }
     if (t.kind == IoTarget::Kind::App)
     {
         auto s = std::make_shared<AppCaptureInput>();

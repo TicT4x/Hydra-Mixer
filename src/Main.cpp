@@ -333,6 +333,11 @@ public:
         };
         correctionSync = std::make_unique<CorrectionPoolSync> (*engine);   // after the session: its profiles get linked
         remoteControl = std::make_unique<RemoteControl> (*engine, session->scenes);
+        remoteControl->onChannelsChanged = [this]
+        {
+            session->prefsVersion.fetch_add (1);   // sources are saved with the session
+            if (auto* mc = window != nullptr ? window->getMain() : nullptr) mc->refreshAll();
+        };
         remoteControl->nameProvider = [this]
         {
             auto& hub = net::Hub::get();
@@ -541,6 +546,7 @@ private:
         if (session == nullptr || window == nullptr) return;
         const auto& p = session->prefs;
         engine->autoReconnect = p.autoReconnect;
+        engine->autoRestartOnGlitch = p.autoRestartOnGlitch;
         if (p.vacDirect != isVacDirectEnabled())
         {
             setVacDirectEnabled (p.vacDirect);
@@ -647,13 +653,14 @@ private:
     void applyRemote()
     {
         auto& p = session->prefs;
-        if (p.remoteEnabled && p.remoteCode.isEmpty())
+        if ((p.remoteEnabled || p.dashLocal) && p.remoteCode.isEmpty())
         {
             p.remoteCode = remote::Server::newCode();
             session->prefsVersion.fetch_add (1);
         }
         juce::String err;
-        remoteControl->apply (p.remoteEnabled, p.remotePort, p.remoteCode, err);
+        // Dashboards on this PC without Remote: the same server, but only 127.0.0.1 can connect.
+        remoteControl->apply (p.remoteEnabled || p.dashLocal, p.remotePort, p.remoteCode, err, ! p.remoteEnabled);
     }
 
     struct ChangeCounter : juce::ChangeListener

@@ -172,6 +172,12 @@ std::unique_ptr<juce::Component> makeUtilityPanel (UiContext&, UtilityFx&);
 std::unique_ptr<juce::Component> makeTransposePanel (UiContext&, ChannelFx&);
 std::unique_ptr<juce::Component> makeCompPanel (UiContext&, CompFx&);
 std::unique_ptr<juce::Component> makeSidechainPanel (UiContext&, int channel, SidechainFx&);
+/** The Reverb window (for HydraShots). */
+std::unique_ptr<juce::Component> makeReverbPanel (UiContext&, ReverbFx&);
+/** The De-Esser window (for HydraShots). */
+std::unique_ptr<juce::Component> makeDeEsserPanel (UiContext&, DeEsserFx&);
+/** The Saturation window with its live pictures (for HydraShots). */
+std::unique_ptr<juce::Component> makeSaturationPanel (UiContext&, SaturationFx&);
 /** The effect chain of a channel as in the inspector (the recorder window shows it for its tracks). */
 std::unique_ptr<juce::Component> makeFxRack (UiContext&, int channel, std::function<void()> scanPlugins);
 void updateFxRackMeters (juce::Component* rack);
@@ -199,12 +205,12 @@ private:
     juce::String shownName() const;
     void layoutHeader();   // bypass switch right after the channel name
     int codeWidth() const; // width of the channel's code ("IN 3") with the gap to its name
-    bool channelIdle() const; // the engine skips the shown chain (channel not heard)
+    int channelIdle() const;  // the engine skips the shown chain: 1 channel not heard, 2 its device is not connected
 
     UiContext& ctx;
     int current = -1;
     std::unique_ptr<juce::Component> content;
     std::unique_ptr<Toggle> bypass, post;   // header: bypass the chain / PRE-POST fader
-    bool idleShown = false;
+    int idleShown = 0;      // channelIdle() as drawn
 };
 } // namespace hydra

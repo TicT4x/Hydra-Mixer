@@ -1,6 +1,7 @@
 #include "Inspector.h"
 #include "VBlank.h"
 #include "state/ChannelClipboard.h"
+#include "state/UndoHistory.h"
 #include "state/Presets.h"
 #include "state/CorrectionPool.h"
 #include "EffectBrowser.h"
@@ -176,7 +177,7 @@ struct Section : juce::Component
     {
         chained = true;
         remove.onClick = std::move (onRemove);
-        remove.setTooltip ("Remove " + title + " from the chain (its settings go back to the defaults; Ctrl+Z brings them back)");
+        remove.setTooltip ("Remove " + title + " from the chain (Ctrl+Z brings it back with its settings)");
         addAndMakeVisible (remove);
         addAndMakeVisible (grip);
         grip.onMenu = [this] { if (onMenu) onMenu(); };
@@ -947,6 +948,146 @@ private:
     bool pointShown = false;
 };
 
+/** The compressor window's scrolling waveform (27.11., like the de-esser's): the signal after INPUT (grey), what the
+    compressor takes away (in its colour, on top), the reduction hanging from the top and THRESHOLD (dashed, drag it).
+    Vertical axis in dB (-60 dB at the centre line, 0 dBFS at the edges), so the coloured band is exactly the
+    reduction in dB and starts where the signal crosses THRESHOLD. Reads CompScope, which the audio thread fills only
+    while views > 0 (counted here too). */
+class CompWave final : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
+{
+public:
+    explicit CompWave (CompFx& f) : fx (f)
+    {
+        fx.views.fetch_add (1);
+        startTimerHz (30);
+        setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
+        setTooltip ("Grey: the signal (after INPUT). Coloured: what the compressor takes away (before MAKEUP). "
+                    "Dashed: THRESHOLD (drag it, double-click = default). Top: the reduction");
+    }
+    ~CompWave() override { fx.views.fetch_sub (1); }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat();
+        const float corner = theme::deep() ? 3.0f : 6.0f;
+        g.setColour (theme::bg.withAlpha (theme::light() ? 0.35f : 0.55f));
+        g.fillRoundedRectangle (r, corner);
+        plot = r.reduced (8.0f, 6.0f);
+        const float mid = plot.getCentreY(), half = plot.getHeight() * 0.5f;
+        auto h = [half] (float a) { return half * juce::jlimit (0.0f, 1.0f, (gainToDb (a) + kSpanDb) / kSpanDb); };
+
+        g.setColour (theme::outline.withAlpha (0.35f));
+        for (float db = -12.0f; db > -kSpanDb; db -= 12.0f)
+        {
+            const float o = half * (db + kSpanDb) / kSpanDb;
+            g.drawHorizontalLine ((int) (mid - o), plot.getX(), plot.getRight());
+            g.drawHorizontalLine ((int) (mid + o), plot.getX(), plot.getRight());
+        }
+        g.setColour (theme::outline.withAlpha (0.6f));
+        g.drawHorizontalLine ((int) mid, plot.getX(), plot.getRight());
+
+        const auto& sc = *fx.scope;
+        const uint32_t written = sc.written.load (std::memory_order_acquire);
+        const int count = (int) juce::jmin<uint32_t> (written, (uint32_t) kShown);
+        const float dx = plot.getWidth() / (float) kShown;
+        const bool on = fx.on->isOn();
+        const auto col = on ? theme::fxComp : theme::textFaint;
+        auto xOf = [&] (int i) { return plot.getRight() - (float) (count - i) * dx; };   // newest at the right
+        auto at = [&] (int i, dsp::CompScope::Field f) { return sc.get (written - (uint32_t) count + (uint32_t) i, f); };
+        if (count > 1)
+        {
+            auto shape = [&] (dsp::CompScope::Field f)
+            {
+                juce::Path p;
+                p.startNewSubPath (xOf (0), mid - h (at (0, f)));
+                for (int i = 1; i < count; ++i) p.lineTo (xOf (i), mid - h (at (i, f)));
+                for (int i = count - 1; i >= 0; --i) p.lineTo (xOf (i), mid + h (at (i, f)));
+                p.closeSubPath();
+                return p;
+            };
+            // What remains in grey, what is taken away as a coloured band from there to the input (both halves).
+            auto band = [&] (float side)
+            {
+                juce::Path p;
+                p.startNewSubPath (xOf (0), mid - side * h (at (0, dsp::CompScope::in)));
+                for (int i = 1; i < count; ++i) p.lineTo (xOf (i), mid - side * h (at (i, dsp::CompScope::in)));
+                for (int i = count - 1; i >= 0; --i) p.lineTo (xOf (i), mid - side * h (at (i, dsp::CompScope::out)));
+                p.closeSubPath();
+                return p;
+            };
+            g.setColour (theme::text.withAlpha (theme::light() ? 0.22f : 0.18f));
+            g.fillPath (shape (dsp::CompScope::out));
+            g.setColour (col.withAlpha (0.85f));
+            g.fillPath (band (1.0f));
+            g.fillPath (band (-1.0f));
+
+            // Reduction, hanging from the top (0 .. 24 dB over a third of the height).
+            constexpr float grMax = 24.0f;
+            juce::Path gr;
+            gr.startNewSubPath (xOf (0), plot.getY());
+            for (int i = 0; i < count; ++i)
+                gr.lineTo (xOf (i), plot.getY() + plot.getHeight() * 0.33f * juce::jmin (1.0f, at (i, dsp::CompScope::gr) / grMax));
+            gr.lineTo (xOf (count - 1), plot.getY());
+            gr.closeSubPath();
+            g.setColour (col.withAlpha (0.35f));
+            g.fillPath (gr);
+        }
+
+        const float ty = thresholdY();
+        juce::Path line;
+        line.startNewSubPath (plot.getX(), ty);
+        line.lineTo (plot.getRight(), ty);
+        juce::Path dashed;
+        const float dashes[] = { 5.0f, 4.0f };
+        juce::PathStrokeType (1.2f).createDashedStroke (dashed, line, dashes, 2);
+        g.setColour (dragging || hover ? theme::text : theme::text.withAlpha (0.75f));
+        g.fillPath (dashed);
+        g.setFont (theme::font (10.0f, true));
+        g.drawText ("THRESHOLD " + juce::String (fx.thr->get(), 1) + " dB", juce::Rectangle<float> (plot.getX() + 4.0f, ty - 15.0f, 160.0f, 13.0f),
+                    juce::Justification::centredLeft);
+        const float now = fx.gr.load();
+        g.setColour (now > 0.05f ? col : theme::textDim);
+        g.drawText (now > 0.05f ? "GR -" + juce::String (now, 1) + " dB" : juce::String ("GR 0 dB"), juce::Rectangle<float> (plot.getRight() - 84.0f, plot.getY() + 2.0f, 80.0f, 13.0f),
+                    juce::Justification::centredRight);
+    }
+
+    void mouseMove (const juce::MouseEvent& e) override { setHover (std::abs ((float) e.y - thresholdY()) < 8.0f); }
+    void mouseExit (const juce::MouseEvent&) override { setHover (false); }
+    void mouseDown (const juce::MouseEvent& e) override { dragging = true; drag (e); }
+    void mouseDrag (const juce::MouseEvent& e) override { drag (e); }
+    void mouseUp (const juce::MouseEvent&) override { dragging = false; repaint(); }
+    void mouseDoubleClick (const juce::MouseEvent&) override { fx.thr->reset(); }
+
+private:
+    static constexpr float kSpanDb = 60.0f;
+    static constexpr int kShown = 400;   // columns of ~10 ms: the last 4 s
+
+    void setHover (bool h) { if (h != hover) { hover = h; repaint(); } }
+    float thresholdY() const
+    {
+        const float half = plot.getHeight() * 0.5f;
+        return plot.getCentreY() - half * juce::jlimit (0.0f, 1.0f, (fx.thr->get() + kSpanDb) / kSpanDb);
+    }
+    void drag (const juce::MouseEvent& e)
+    {
+        const float half = juce::jmax (1.0f, plot.getHeight() * 0.5f);
+        const float db = juce::jlimit (-kSpanDb, 0.0f, ((plot.getCentreY() - (float) e.y) / half) * kSpanDb - kSpanDb);
+        fx.thr->set (std::round (db * 10.0f) / 10.0f);
+        repaint();
+    }
+    void timerCallback() override
+    {
+        const auto w = fx.scope->written.load (std::memory_order_relaxed);
+        const auto v = fx.thr->getVersion() * 31u + fx.on->getVersion() * 13u;
+        if (w != shownCols || v != shownVersion) { shownCols = w; shownVersion = v; repaint(); }
+    }
+
+    CompFx& fx;
+    juce::Rectangle<float> plot { 0, 0, 1, 1 };
+    uint32_t shownCols = 0, shownVersion = 0;
+    bool hover = false, dragging = false;
+};
+
 class CompPanel final : public AdvancedPanel
 {
 public:
@@ -956,20 +1097,42 @@ public:
           attack (c, *s.attack, "ATTACK", theme::fxComp), release (c, *s.release, "RELEASE", theme::fxComp),
           makeup (c, *s.makeup, "MAKEUP", theme::fxComp), autoMakeup (c, *s.autoGain, "AUTO GAIN", theme::fxComp),
           on (c, *s.on, "ON", theme::fxComp), curve (s),
-          gr ([&s] { return s.gr.load() / 24.0f; }, theme::fxComp, "GR")
+          gr ([&s] { return s.gr.load() / 24.0f; }, theme::fxComp, "GR"),
+          fx (s), character (c, *s.character, theme::fxComp, { "CLEAN", "OPTO" }),
+          valve (c, *s.valve, theme::fxComp, { "OFF", "WARM", "FOCUS", "BODY", "EDGE" }),
+          color (c, *s.color, "COLOR", theme::fxComp), mix (c, *s.mix, "MIX", theme::fxComp),
+          scOn (c, *s.scOn, "HP", theme::fxComp), scFreq (c, *s.scFreq, "FREQ", theme::fxComp), wave (s)
     {
-        showValues ({ &input, &thr, &ratio, &knee, &attack, &release, &makeup });
-        for (juce::Component* k : std::initializer_list<juce::Component*> { &input, &thr, &ratio, &knee, &attack, &release, &makeup, &autoMakeup, &on, &curve, &gr })
+        showValues ({ &input, &thr, &ratio, &knee, &attack, &release, &makeup, &mix, &color, &scFreq });
+        for (juce::Component* k : std::initializer_list<juce::Component*> { &input, &thr, &ratio, &knee, &attack, &release, &makeup, &autoMakeup, &on, &curve, &gr,
+                                                                            &character, &valve, &color, &mix, &scOn, &scFreq, &wave, &valveInfo })
             addAndMakeVisible (k);
+        valveInfo.setFont (theme::font (11.0f));
+        valveInfo.setJustificationType (juce::Justification::centredLeft);
+        valveInfo.setInterceptsMouseClicks (false, false);
         on.setTooltip ("Switch the compressor on or off");
         autoMakeup.setTooltip ("Makes up for the reduction at 0 dBFS automatically");
-        setSize (660, 2 * kPad + 2 * kCardHeight + kGap);
+        character.setTooltip ("CLEAN: exact attack and release. OPTO: like an optical compressor (Tube-Tech CL 1B, LA-2A): the first half "
+                              "of the reduction comes back with RELEASE, the rest slowly, and longer compression recovers more slowly");
+        valve.setTooltip ("Tube colour after the compressor: adds harmonics and a little tone, not distortion (the level stays the same).\n"
+                          "WARM: even harmonics from lows and mids, slightly softer highs.\n"
+                          "FOCUS: harmonics from the upper mids, a little presence: brings a voice forward.\n"
+                          "BODY: the low end saturates and gets fuller.\n"
+                          "EDGE: odd harmonics from the mids: bite and density.\n"
+                          "Zero latency, little CPU");
+        color.setTooltip ("How much valve colour: 0 % = clean, 100 % = as designed, 200 % = twice as much. "
+                          "Only the amount changes, not the character (it is not a drive)");
+        mix.setTooltip ("Parallel compression: blends the uncompressed signal back in (100 % = only compressed)");
+        scOn.setTooltip ("High pass in the detector only: bass no longer pumps the compressor, the sound keeps its low end");
+        setSize (660, 2 * kPad + kWaveHeight + 3 * kCardHeight + 3 * kGap);
     }
 
     void resized() override
     {
         cards.clear();
         auto r = getLocalBounds().reduced (kPad);
+        wave.setBounds (card (r.removeFromTop (kWaveHeight), "Waveform").reduced (0, 2));
+        r.removeFromTop (kGap);
         {
             auto c = card (r.removeFromRight (210), "Curve");
             gr.setBounds (c.removeFromBottom (12));
@@ -981,20 +1144,64 @@ public:
         const auto top = r.removeFromTop (kCardHeight);
         rowLayout (card (top, "Compressor"), { &input, &thr, &ratio, &knee });
         on.setBounds (captionSlot (top, 44));
+        character.setBounds (captionSlot (top, 104, 52));
         r.removeFromTop (kGap);
 
-        const auto bottom = r.removeFromTop (kCardHeight);
-        rowLayout (card (bottom, "Timing and output"), { &attack, &release, &makeup });
-        autoMakeup.setBounds (captionSlot (bottom, 84));
+        const auto middle = r.removeFromTop (kCardHeight);
+        rowLayout (card (middle, "Timing and output"), { &attack, &release, &makeup, &mix });
+        autoMakeup.setBounds (captionSlot (middle, 84));
+        r.removeFromTop (kGap);
+
+        auto bottom = r.removeFromTop (kCardHeight);
+        const auto side = bottom.removeFromRight (120);
+        bottom.removeFromRight (kGap);
+        {
+            auto v = card (bottom, "Valve");
+            valve.setBounds (v.removeFromTop (24));
+            v.removeFromTop (2);
+            color.setBounds (v.removeFromRight (84));
+            v.removeFromRight (8);
+            valveInfo.setBounds (v.reduced (0, 4));
+        }
+        scFreq.setBounds (card (side, "Sidechain").withSizeKeepingCentre (84, kKnobs));
+        scOn.setBounds (captionSlot (side, 36));
     }
 
 private:
-    void tick() override { curve.update(); }
+    void tick() override
+    {
+        curve.update();
+        if (const int v = juce::roundToInt (fx.valve->get()); v != shownValve)
+        {
+            shownValve = v;
+            static const char* const what[] = {
+                "No colour: the compressor stays clean",
+                "Even harmonics from lows and mids, slightly softer highs",
+                "Harmonics from the upper mids, a little presence: brings a voice forward",
+                "The low end saturates and gets fuller",
+                "Odd harmonics from the mids: bite and density",
+            };
+            valveInfo.setText (what[juce::jlimit (0, dsp::CompSettings::numValves - 1, v)], juce::dontSendNotification);
+            valveInfo.setColour (juce::Label::textColourId, v > 0 ? theme::textDim : theme::textFaint);
+        }
+        color.setAlpha (fx.valve->get() >= 0.5f ? 1.0f : 0.4f);   // only acts with a colour chosen
+        // The sidechain frequency only acts when its switch is on: shown faint otherwise.
+        scFreq.setAlpha (fx.scOn->isOn() ? 1.0f : 0.4f);
+    }
 
     Knob input, thr, ratio, knee, attack, release, makeup;
     Toggle autoMakeup, on;
     CompCurve curve;
     LiveBar gr;
+    CompFx& fx;
+    ChoiceSegments character, valve;
+    Knob color, mix;
+    Toggle scOn;
+    Knob scFreq;
+    CompWave wave;
+    juce::Label valveInfo;
+    int shownValve = -1;
+    static constexpr int kWaveHeight = 190;
 };
 
 //==============================================================================
@@ -2703,32 +2910,1173 @@ private:
     int ticks = 0;
 };
 
-class SaturationUnit final : public juce::Component
+//==============================================================================
+// Saturation window (27.11., wish of the user: "understand what the saturator does, live"): the curve with the
+// signal on it, the spectrum (what is added), the signal path with live values, tone / drive by frequency.
+namespace satui
+{
+constexpr double kViewSr = 48000.0;   // the frequency pictures (the shapes hardly change with the rate)
+using dsp::SaturatorScope;
+using SS = dsp::SaturatorSettings;
+
+/** What the panel reads from the audio thread 30 times a second; the views draw from it. */
+struct Live
+{
+    static constexpr int kN = SaturatorScope::kLen;
+    std::array<float, kN> in {}, out {};        // oldest first
+    std::vector<float> specIn, specOut, specAdd; // dBFS per FFT bin, smoothed
+    bool flowing = false;                        // audio arrived recently
+    float peakIn = 0, rmsIn = 0, rmsAdd = 0, levelDb = 0, shift = 0, zoom = 0.5f;
+    int mode = 0;
+};
+
+inline juce::String dbText (float lin, int dec = 1) { return lin > 1.0e-6f ? juce::String (gainToDb (lin), dec) : juce::String ("-inf"); }
+
+/** Card background inside a card (darker plot area). */
+inline void plotBackground (juce::Graphics& g, juce::Rectangle<float> r)
+{
+    g.setColour (theme::bg.withAlpha (theme::light() ? 0.35f : 0.55f));
+    g.fillRoundedRectangle (r, theme::deep() ? 3.0f : 6.0f);
+}
+
+inline void dashedLine (juce::Graphics& g, juce::Line<float> l, float w = 1.0f)
+{
+    juce::Path p, d;
+    p.startNewSubPath (l.getStart()); p.lineTo (l.getEnd());
+    const float dashes[] = { 4.0f, 4.0f };
+    juce::PathStrokeType (w).createDashedStroke (d, p, dashes, 2);
+    g.fillPath (d);
+}
+
+//------------------------------------------------------------------------------
+/** Input -> output: the curve of the current settings, the untouched diagonal, and the last samples of the signal
+    as dots (where your audio sits on the curve right now). Zooms to the signal's peaks. */
+class Transfer final : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    SaturationUnit (UiContext& c, SaturationFx& f, const juce::String& title)
-        : section (title, theme::fxSaturation),
-          on (c, *f.on, "ON", theme::fxSaturation), drive (c, *f.drive, "DRIVE", theme::fxSaturation),
+    Transfer (SaturationFx& f, const Live& l) : fx (f), live (l)
+    {
+        setTooltip ("Input (right) against output (up). Dashed: nothing changes. Coloured line: the curve at these settings. "
+                    "Dots: your signal right now - the further they leave the dashed line, the more the saturator works. "
+                    "When the dots draw a loop instead of a line, the stage has memory: TAPE's filters, TUBE's bias that "
+                    "loud peaks push away. The view zooms to the loudest peaks");
+    }
+    void paint (juce::Graphics& g) override
+    {
+        auto area = getLocalBounds().toFloat();
+        plotBackground (g, area);
+        const float side = juce::jmin (area.getWidth(), area.getHeight()) - 28.0f;
+        const auto plot = juce::Rectangle<float> (side, side).withCentre (area.getCentre().translated (6.0f, -4.0f));
+        const float R = live.zoom;
+        auto px = [&] (double x) { return plot.getCentreX() + (float) (x / R) * plot.getWidth() * 0.5f; };
+        auto py = [&] (double y) { return plot.getCentreY() - (float) (y / R) * plot.getHeight() * 0.5f; };
+
+        g.setColour (theme::outline.withAlpha (0.35f));
+        g.drawRect (plot, 1.0f);
+        g.drawHorizontalLine ((int) plot.getCentreY(), plot.getX(), plot.getRight());
+        g.drawVerticalLine ((int) plot.getCentreX(), plot.getY(), plot.getBottom());
+        g.setColour (theme::textFaint);
+        dashedLine (g, { px (-R), py (-R), px (R), py (R) });
+
+        g.saveState();
+        g.reduceClipRegion (plot.toNearestInt());
+        const auto s = fx.settings();
+        const auto col = fx.on->isOn() ? theme::fxSaturation : theme::textFaint;
+        const int shown = 1536;
+        // An asymmetric curve also makes DC, which the effect removes (DC blocker): the curve is drawn shifted by what
+        // this signal's DC is, so it sits where the dots are.
+        double dc = 0.0;
+        if (live.flowing && s.mode != SS::tape)
+        {
+            for (int i = Live::kN - shown; i < Live::kN; ++i)
+                dc += live.out[(size_t) i] - dsp::Saturator::transfer (s, live.in[(size_t) i], live.shift);
+            dc /= shown;
+        }
+        auto curvePath = [&] (double shift)
+        {
+            juce::Path p;
+            const int steps = juce::jmax (32, (int) plot.getWidth());
+            for (int i = 0; i <= steps; ++i)
+            {
+                const double x = -R + 2.0 * R * i / steps;
+                const auto pt = juce::Point<float> (px (x), py (dsp::Saturator::transfer (s, x, shift) + dc));
+                if (i == 0) p.startNewSubPath (pt); else p.lineTo (pt);
+            }
+            return p;
+        };
+        // Dots first, the curve on top.
+        if (live.flowing)
+        {
+            g.setColour (theme::text.withAlpha (theme::light() ? 0.30f : 0.22f));
+            for (int i = Live::kN - shown; i < Live::kN; ++i)
+                g.fillRect (px (live.in[(size_t) i]) - 1.0f, py (live.out[(size_t) i]) - 1.0f, 2.0f, 2.0f);
+        }
+        if (s.mode == SS::tube && live.shift > 0.004f)
+        {
+            g.setColour (col.withAlpha (0.4f));
+            g.strokePath (curvePath (live.shift), juce::PathStrokeType (1.2f));
+        }
+        g.setColour (col);
+        g.strokePath (curvePath (0.0), juce::PathStrokeType (2.0f));
+        g.restoreState();
+
+        g.setFont (theme::font (9.5f, true));
+        g.setColour (theme::textDim);
+        g.drawText ("IN", juce::Rectangle<float> (plot.getRight() - 30.0f, plot.getBottom() + 2.0f, 30.0f, 12.0f), juce::Justification::centredRight);
+        g.drawText ("OUT", juce::Rectangle<float> (plot.getX() - 26.0f, plot.getY(), 24.0f, 12.0f), juce::Justification::centredRight);
+        g.setFont (theme::font (9.5f));
+        g.drawText ("edges = " + juce::String (juce::roundToInt (gainToDb (R))) + " dBFS", juce::Rectangle<float> (plot.getX(), plot.getBottom() + 2.0f, 120.0f, 12.0f),
+                    juce::Justification::centredLeft);
+        if (s.mode == SS::tube && live.shift > 0.004f)
+            g.drawText ("faint: pushed by grid current", plot.withTrimmedBottom (plot.getHeight() - 14.0f).reduced (4.0f, 0.0f), juce::Justification::centredRight);
+        if (! live.flowing)
+        {
+            g.setColour (theme::textDim);
+            g.setFont (theme::font (11.0f));
+            g.drawText (fx.on->isOn() ? "waiting for audio" : "effect is off", plot.withTrimmedTop (plot.getHeight() * 0.62f), juce::Justification::centredTop);
+        }
+    }
+
+private:
+    SaturationFx& fx;
+    const Live& live;
+};
+
+//------------------------------------------------------------------------------
+/** Log frequency axis shared by the spectrum and the response. */
+struct FreqAxis
+{
+    juce::Rectangle<float> r;
+    float x (double f) const { return r.getX() + r.getWidth() * (float) (std::log (f / 20.0) / std::log (1000.0)); }
+    double f (float px) const { return 20.0 * std::pow (1000.0, (double) ((px - r.getX()) / juce::jmax (1.0f, r.getWidth()))); }
+    void grid (juce::Graphics& g) const
+    {
+        g.setFont (theme::font (9.0f));
+        for (double f0 : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 })
+        {
+            const bool major = f0 == 100.0 || f0 == 1000.0 || f0 == 10000.0;
+            g.setColour (theme::outline.withAlpha (major ? 0.45f : 0.2f));
+            g.drawVerticalLine ((int) x (f0), r.getY(), r.getBottom());
+            g.setColour (theme::textFaint);
+            g.drawText (f0 >= 1000.0 ? juce::String ((int) (f0 / 1000.0)) + "k" : juce::String ((int) f0),
+                        juce::Rectangle<float> (x (f0) - 15.0f, r.getBottom() + 1.0f, 30.0f, 11.0f), juce::Justification::centred);
+        }
+    }
+};
+
+/** Spectrum: the input (grey area), the output (line) and what the saturator adds or changes (coloured area). With
+    a tone you see its harmonics appear; with music the coloured area shows where the colour goes. */
+class Spectrum final : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    Spectrum (SaturationFx& f, const Live& l) : fx (f), live (l)
+    {
+        setTooltip ("Grey: the input. Line: the output. Coloured: the difference - the harmonics and changes the saturator "
+                    "adds (TAPE also shows its bump and top here). Play a single note or tone to see the harmonics clearly");
+    }
+    void paint (juce::Graphics& g) override
+    {
+        auto area = getLocalBounds().toFloat();
+        plotBackground (g, area);
+        FreqAxis ax { area.reduced (28.0f, 8.0f).withTrimmedBottom (10.0f).withTrimmedLeft (-4.0f) };
+        const auto& r = ax.r;
+        ax.grid (g);
+        auto yOf = [&] (float db) { return r.getY() + r.getHeight() * juce::jlimit (0.0f, 1.0f, -db / kRangeDb); };
+        g.setFont (theme::font (9.0f));
+        for (float db = -20.0f; db > -kRangeDb; db -= 20.0f)
+        {
+            g.setColour (theme::outline.withAlpha (0.2f));
+            g.drawHorizontalLine ((int) yOf (db), r.getX(), r.getRight());
+            g.setColour (theme::textFaint);
+            g.drawText (juce::String ((int) db), juce::Rectangle<float> (area.getX() + 2.0f, yOf (db) - 6.0f, 22.0f, 12.0f), juce::Justification::centredRight);
+        }
+        if (live.specIn.empty() || ! live.flowing)
+        {
+            g.setColour (theme::textDim);
+            g.setFont (theme::font (11.0f));
+            g.drawText (fx.on->isOn() ? "waiting for audio" : "effect is off", r, juce::Justification::centred);
+            return;
+        }
+        const int nb = (int) live.specIn.size();
+        const double binHz = kViewSr / (2.0 * (nb - 1));
+        auto column = [&] (const std::vector<float>& sp, float x0)
+        {
+            // Highest bin under this pixel column (or the nearest one below 1 bin per column).
+            const double f0 = ax.f (x0), f1 = ax.f (x0 + 1.0f);
+            if (f1 - f0 < binHz)   // less than a bin per pixel (the bass): interpolate, no stairs
+            {
+                const double fb = juce::jlimit (1.0, (double) (nb - 2), 0.5 * (f0 + f1) / binHz);
+                const int b = (int) fb;
+                const float t = (float) (fb - b);
+                return sp[(size_t) b] + t * (sp[(size_t) b + 1] - sp[(size_t) b]);
+            }
+            int b0 = (int) std::floor (f0 / binHz), b1 = (int) std::ceil (f1 / binHz);
+            b0 = juce::jlimit (1, nb - 1, b0); b1 = juce::jlimit (b0, nb - 1, b1);
+            float m = -200.0f;
+            for (int b = b0; b <= b1; ++b) m = juce::jmax (m, sp[(size_t) b]);
+            return m;
+        };
+        auto path = [&] (const std::vector<float>& sp, bool closed)
+        {
+            juce::Path p;
+            bool started = false;
+            for (float x0 = r.getX(); x0 < r.getRight(); x0 += 1.0f)
+            {
+                const float y = yOf (column (sp, x0));
+                if (! started) { p.startNewSubPath (x0, closed ? r.getBottom() : y); if (closed) p.lineTo (x0, y); started = true; }
+                else p.lineTo (x0, y);
+            }
+            if (closed) { p.lineTo (r.getRight(), r.getBottom()); p.closeSubPath(); }
+            return p;
+        };
+        const auto col = fx.on->isOn() ? theme::fxSaturation : theme::textFaint;
+        g.saveState();
+        g.reduceClipRegion (r.toNearestInt());
+        g.setColour (theme::text.withAlpha (theme::light() ? 0.16f : 0.12f));
+        g.fillPath (path (live.specIn, true));
+        g.setColour (col.withAlpha (0.45f));
+        g.fillPath (path (live.specAdd, true));
+        g.setColour (col.withAlpha (0.95f));
+        g.strokePath (path (live.specOut, false), juce::PathStrokeType (1.2f));
+        g.restoreState();
+
+        g.setFont (theme::font (9.5f, true));
+        g.setColour (theme::textDim);
+        g.drawText ("grey in   line out   colour = added", r.withHeight (14.0f).reduced (4.0f, 0.0f), juce::Justification::centredRight);
+    }
+
+private:
+    static constexpr float kRangeDb = 110.0f;
+    SaturationFx& fx;
+    const Live& live;
+};
+
+//------------------------------------------------------------------------------
+/** The signal path of the mode as boxes, each with what it does now (live values). */
+class SignalPath final : public juce::Component
+{
+public:
+    SignalPath (SaturationFx& f, const Live& l) : fx (f), live (l) {}
+    void paint (juce::Graphics& g) override
+    {
+        struct Box { juce::String title, value; float bar = -1.0f; bool key = false; };
+        const auto s = fx.settings();
+        std::vector<Box> boxes;
+        boxes.push_back ({ "IN", live.flowing ? "peak " + dbText (live.peakIn) + " dBFS" : juce::String ("no signal") });
+        const juce::String drive = (s.driveDb >= 0 ? "+" : "") + juce::String (s.driveDb, 1) + " dB";
+        const juce::String warm = juce::String (juce::roundToInt (s.warmth * 100.0f)) + " %";
+        if (s.mode == SS::tape)
+        {
+            static const char* tau[] = { "70 us IEC", "50 us NAB", "17.5 us AES" };
+            static const char* ips[] = { "7.5 ips", "15 ips", "30 ips" };
+            const auto h = dsp::TapeSaturator::headEq (s.speed, s.warmth, kViewSr);
+            boxes.push_back ({ "RECORD EQ", "highs up to +6 dB, " + juce::String (tau[juce::jlimit (0, 2, s.speed)]) });
+            boxes.push_back ({ "MAGNETIC TAPE", juce::String (ips[juce::jlimit (0, 2, s.speed)]) + ", drive " + drive, -1.0f, true });
+            boxes.push_back ({ "PLAYBACK EQ", "highs back down: level flat" });
+            boxes.push_back ({ "HEAD", "bump " + juce::String (juce::roundToInt (h.bumpHz)) + " Hz +" + juce::String (h.bumpDb, 1) + " dB, top "
+                                       + (h.lpHz > 0 ? juce::String (h.lpHz / 1000.0, 1) + " kHz" : juce::String ("open")) });
+        }
+        else if (s.mode == SS::tube)
+        {
+            const double b = dsp::TubeSaturator::biasOf (s);
+            boxes.push_back ({ "GRID", "less sub bass and top drive it" });
+            boxes.push_back ({ "TRIODE", "bias " + juce::String (b, 2) + (live.shift > 0.004f ? " -> " + juce::String (b - live.shift, 2) : juce::String()),
+                               (float) (live.shift / dsp::TubeSaturator::maxShift()), true });
+            boxes.push_back ({ "TRANSFORMER", "loud bass gets denser" });
+        }
+        else
+        {
+            boxes.push_back ({ "HIGHS -4 dB", "only into the curve" });
+            boxes.push_back ({ "SOFT CURVE", "drive " + drive + ", warmth " + warm, -1.0f, true });
+        }
+        boxes.push_back ({ "ADDED", live.flowing && live.rmsIn > 1.0e-6f ? dbText (live.rmsAdd / live.rmsIn) + " dB vs signal" : juce::String ("-") });
+        boxes.push_back ({ "MIX / OUT", juce::String (juce::roundToInt (s.mix * 100.0f)) + " %, " + (s.outputDb >= 0 ? "+" : "") + juce::String (s.outputDb, 1) + " dB" });
+
+        const auto col = fx.on->isOn() ? theme::fxSaturation : theme::textFaint;
+        auto r = getLocalBounds().toFloat();
+        const float arrow = 14.0f;
+        const int n = (int) boxes.size();
+        const float w = (r.getWidth() - arrow * (float) (n - 1)) / (float) n;
+        for (int i = 0; i < n; ++i)
+        {
+            const auto& b = boxes[(size_t) i];
+            auto br = juce::Rectangle<float> (r.getX() + (float) i * (w + arrow), r.getY(), w, r.getHeight());
+            plotBackground (g, br);
+            g.setColour (b.key ? col : theme::outline.withAlpha (0.5f));
+            g.drawRoundedRectangle (br.reduced (0.5f), theme::deep() ? 3.0f : 6.0f, b.key ? 1.5f : 1.0f);
+            auto tr = br.reduced (7.0f, 5.0f);
+            g.setColour (b.key ? col : theme::text);
+            g.setFont (theme::font (10.0f, true));
+            g.drawFittedText (b.title, tr.removeFromTop (14.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.8f);
+            if (b.bar >= 0.0f)
+            {
+                auto bar = tr.removeFromBottom (4.0f);
+                g.setColour (theme::outline.withAlpha (0.4f));
+                g.fillRoundedRectangle (bar, 2.0f);
+                g.setColour (col);
+                g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * juce::jlimit (0.0f, 1.0f, b.bar)), 2.0f);
+                tr.removeFromBottom (2.0f);
+            }
+            g.setColour (theme::textDim);
+            g.setFont (theme::font (9.5f));
+            g.drawFittedText (b.value, tr.toNearestInt(), juce::Justification::topLeft, 2, 0.8f);
+            if (i < n - 1)
+            {
+                g.setColour (theme::textFaint);
+                const float ax = br.getRight() + arrow * 0.5f, ay = br.getCentreY();
+                juce::Path p;
+                p.addTriangle (ax - 3.0f, ay - 4.0f, ax - 3.0f, ay + 4.0f, ax + 3.0f, ay);
+                g.fillPath (p);
+            }
+        }
+    }
+
+private:
+    SaturationFx& fx;
+    const Live& live;
+};
+
+//------------------------------------------------------------------------------
+/** By frequency: how hard each frequency hits the curve (dashed) and what the effect does to the tone (solid). */
+class Response final : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit Response (SaturationFx& f) : fx (f)
+    {
+        setTooltip ("Dashed: how hard each frequency is driven into the curve (higher = saturates earlier). TAPE drives the "
+                    "highs harder (record EQ), TUBE and CLEAN the highs softer. Solid: what the effect does to the tone of "
+                    "quiet signals - flat except TAPE (head bump, top)");
+    }
+    void paint (juce::Graphics& g) override
+    {
+        auto area = getLocalBounds().toFloat();
+        plotBackground (g, area);
+        FreqAxis ax { area.reduced (26.0f, 8.0f).withTrimmedBottom (10.0f).withTrimmedLeft (-4.0f) };
+        const auto& r = ax.r;
+        ax.grid (g);
+        auto yOf = [&] (double db) { return r.getCentreY() - (float) (db / kSpan) * r.getHeight() * 0.5f; };
+        g.setFont (theme::font (9.0f));
+        for (double db : { -12.0, -6.0, 0.0, 6.0, 12.0 })
+        {
+            g.setColour (theme::outline.withAlpha (db == 0.0 ? 0.5f : 0.2f));
+            g.drawHorizontalLine ((int) yOf (db), r.getX(), r.getRight());
+            g.setColour (theme::textFaint);
+            g.drawText ((db > 0 ? "+" : "") + juce::String ((int) db), juce::Rectangle<float> (area.getX() + 2.0f, yOf (db) - 6.0f, 22.0f, 12.0f),
+                        juce::Justification::centredRight);
+        }
+        const auto s = fx.settings();
+        auto curve = [&] (bool drive)
+        {
+            juce::Path p;
+            for (float x0 = r.getX(); x0 <= r.getRight(); x0 += 2.0f)
+            {
+                const double f = ax.f (x0);
+                const double db = drive ? dsp::Saturator::driveAtDb (s, f, kViewSr) : dsp::Saturator::toneDb (s, f, kViewSr);
+                const auto pt = juce::Point<float> (x0, yOf (juce::jlimit (-kSpan, kSpan, db)));
+                if (x0 == r.getX()) p.startNewSubPath (pt); else p.lineTo (pt);
+            }
+            return p;
+        };
+        const auto col = fx.on->isOn() ? theme::fxSaturation : theme::textFaint;
+        juce::Path dashed;
+        const float dashes[] = { 4.0f, 3.0f };
+        juce::PathStrokeType (1.3f).createDashedStroke (dashed, curve (true), dashes, 2);
+        g.setColour (theme::text.withAlpha (0.7f));
+        g.fillPath (dashed);
+        g.setColour (col);
+        g.strokePath (curve (false), juce::PathStrokeType (2.0f));
+        g.setFont (theme::font (9.5f, true));
+        g.setColour (theme::textDim);
+        g.drawText ("solid tone   dashed drive", r.withHeight (14.0f).reduced (4.0f, 0.0f), juce::Justification::centredRight);
+    }
+
+private:
+    static constexpr double kSpan = 12.0;
+    SaturationFx& fx;
+};
+
+//------------------------------------------------------------------------------
+class Panel final : public AdvancedPanel
+{
+public:
+    Panel (UiContext& c, SaturationFx& f)
+        : fx (f), scope (f.openScope()), transfer (f, live), spectrum (f, live), path (f, live), response (f),
+          on (c, *f.on, "ON", theme::fxSaturation),
+          mode (c, *f.mode, theme::fxSaturation, { "CLEAN", "TAPE", "TUBE" }),
+          speed (c, *f.speed, theme::fxSaturation, { "7.5 IPS", "15 IPS", "30 IPS" }),
+          drive (c, *f.drive, "DRIVE", theme::fxSaturation), warmth (c, *f.warmth, "WARMTH", theme::fxSaturation),
+          mix (c, *f.mix, "MIX", theme::fxSaturation), output (c, *f.output, "OUTPUT", theme::fxSaturation)
+    {
+        scope.views.fetch_add (1);
+        showValues ({ &drive, &warmth, &mix, &output });
+        for (juce::Component* k : std::initializer_list<juce::Component*> { &transfer, &spectrum, &path, &response, &on, &mode, &speed,
+                                                                            &drive, &warmth, &mix, &output, &info })
+            addAndMakeVisible (k);
+        hann.resize ((size_t) Live::kN);
+        for (int i = 0; i < Live::kN; ++i) hann[(size_t) i] = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) (Live::kN - 1));
+        fftBuf.resize ((size_t) Live::kN * 2);
+        info.setText ("Saturation\nA saturator bends loud parts of the signal a little (the curve on the left). That bending adds "
+                      "harmonics - new tones at 2x, 3x, 4x ... the frequency - and makes peaks denser. Quiet parts stay as they are.\n\n"
+                      "CLEAN: a neutral soft curve.\nTAPE: a tape machine. The highs are boosted into the tape and taken back on "
+                      "playback, so they saturate first (softer cymbals and transients), mostly the 3rd harmonic, plus the "
+                      "machine's head bump and top.\nTUBE: a triode stage. Warm 2nd harmonic, loud peaks push the tube's "
+                      "operating point (the faint curve), the transformer thickens loud bass.\n\n"
+                      "Play a single note to see the harmonics in the spectrum.");
+        setSize (920, 2 * kPad + kTop + kGap + kPath + kGap + kBottom);
+    }
+    ~Panel() override { scope.views.fetch_sub (1); }
+
+    void resized() override
+    {
+        cards.clear();
+        auto r = getLocalBounds().reduced (kPad);
+        {
+            auto top = r.removeFromTop (kTop);
+            const auto left = top.removeFromLeft (310);
+            transfer.setBounds (card (left, "Curve: input -> output").withTrimmedTop (2));
+            top.removeFromLeft (kGap);
+            spectrum.setBounds (card (top, "Spectrum").withTrimmedTop (2));
+            info.setBounds (captionSlot (top, 20).withSizeKeepingCentre (InfoButton::kSize, InfoButton::kSize));
+        }
+        r.removeFromTop (kGap);
+        path.setBounds (card (r.removeFromTop (kPath), "Signal path (live)").withTrimmedTop (2));
+        r.removeFromTop (kGap);
+        auto bottom = r.removeFromTop (kBottom);
+        const auto left = bottom.removeFromLeft (380);
+        response.setBounds (card (left, "By frequency").withTrimmedTop (2));
+        bottom.removeFromLeft (kGap);
+        auto set = card (bottom, "Settings");
+        on.setBounds (captionSlot (bottom, 44));
+        auto bar = set.removeFromTop (22).withTrimmedTop (2);
+        speed.setVisible (shownMode == SS::tape);
+        if (speed.isVisible()) { speed.setBounds (bar.removeFromRight (bar.getWidth() / 2)); bar.removeFromRight (6); }
+        mode.setBounds (bar);
+        set.removeFromTop (4);
+        rowLayout (set, { &drive, &warmth, &mix, &output });
+    }
+
+private:
+    static constexpr int kTop = 300, kPath = 92, kBottom = kCardHeight + 28;
+
+    void tick() override
+    {
+        const int m = juce::roundToInt (fx.mode->get());
+        if (m != shownMode) { shownMode = m; resized(); repaint(); }
+
+        const uint32_t w = scope.written.load (std::memory_order_acquire);
+        if (w != lastWritten) { lastWritten = w; idleTicks = 0; }
+        else if (idleTicks < 1000) ++idleTicks;
+        const bool flowing = w > (uint32_t) Live::kN && idleTicks < 15;   // 0.5 s without audio = stopped
+        const uint32_t version = fx.drive->getVersion() + fx.warmth->getVersion() * 3u + fx.mix->getVersion() * 5u + fx.output->getVersion() * 7u
+                                 + fx.mode->getVersion() * 11u + fx.speed->getVersion() * 13u + fx.on->getVersion() * 17u;
+        if (! flowing && ! live.flowing && version == shownVersion) return;
+        shownVersion = version;
+        live.flowing = flowing;
+        if (flowing) read (w);
+        for (juce::Component* v : std::initializer_list<juce::Component*> { &transfer, &spectrum, &path, &response }) v->repaint();
+    }
+
+    void read (uint32_t w)
+    {
+        const int N = Live::kN;
+        for (int i = 0; i < N; ++i)
+        {
+            const uint32_t k = (w - (uint32_t) N + (uint32_t) i) % (uint32_t) N;
+            live.in[(size_t) i] = scope.in[k].load (std::memory_order_relaxed);
+            live.out[(size_t) i] = scope.out[k].load (std::memory_order_relaxed);
+        }
+        live.shift = scope.biasShift.load (std::memory_order_relaxed);
+        live.mode = scope.mode.load (std::memory_order_relaxed);
+        double si = 0, so = 0, sa = 0;
+        float peak = 0;
+        for (int i = 0; i < N; ++i)
+        {
+            const float a = live.in[(size_t) i], b = live.out[(size_t) i];
+            si += (double) a * a; so += (double) b * b; sa += (double) (b - a) * (b - a);
+            if (i >= N - 2400) peak = juce::jmax (peak, std::abs (a));
+        }
+        live.rmsIn = (float) std::sqrt (si / N);
+        live.rmsAdd = (float) std::sqrt (sa / N);
+        live.levelDb = (float) (10.0 * std::log10 ((so + 1e-20) / (si + 1e-20)));
+        live.peakIn = juce::jmax (peak, live.peakIn * 0.9f);   // falls back slowly
+        // Zoom: the loudest peaks fill ~80 % of the plot (fast out, slow in), not below -40 dBFS.
+        const float target = juce::jlimit (0.01f, 1.0f, live.peakIn * 1.25f);
+        live.zoom = target > live.zoom ? target : live.zoom + 0.08f * (target - live.zoom);
+
+        spectrumOf (live.in, live.specIn, false);
+        spectrumOf (live.out, live.specOut, false);
+        spectrumOf (live.out, live.specAdd, true);
+    }
+
+    /** Hann-windowed FFT in dBFS (a sine of amplitude A reads 20 log A), smoothed: fast up, slow down. */
+    void spectrumOf (const std::array<float, Live::kN>& x, std::vector<float>& dst, bool difference)
+    {
+        const int N = Live::kN;
+        for (int i = 0; i < N; ++i)
+        {
+            const float v = difference ? x[(size_t) i] - live.in[(size_t) i] : x[(size_t) i];
+            fftBuf[(size_t) i] = v * hann[(size_t) i];
+        }
+        std::fill (fftBuf.begin() + N, fftBuf.end(), 0.0f);
+        fft.performFrequencyOnlyForwardTransform (fftBuf.data(), true);
+        const int nb = N / 2 + 1;
+        if ((int) dst.size() != nb) dst.assign ((size_t) nb, -200.0f);
+        const float scale = 4.0f / (float) N;
+        for (int b = 0; b < nb; ++b)
+        {
+            const float db = 20.0f * std::log10 (fftBuf[(size_t) b] * scale + 1.0e-10f);
+            float& s = dst[(size_t) b];
+            s = db > s ? 0.5f * (s + db) : s + 0.12f * (db - s);
+        }
+    }
+
+    SaturationFx& fx;
+    SaturatorScope& scope;
+    Live live;
+    Transfer transfer;
+    Spectrum spectrum;
+    SignalPath path;
+    Response response;
+    Toggle on;
+    ChoiceSegments mode, speed;
+    Knob drive, warmth, mix, output;
+    InfoButton info;
+    juce::dsp::FFT fft { 12 };   // 4096 = SaturatorScope::kLen
+    std::vector<float> hann, fftBuf;
+    uint32_t lastWritten = 0, shownVersion = ~0u;
+    int idleTicks = 1000, shownMode = -1;
+};
+} // namespace satui
+
+/** Saturation block: CLEAN / TAPE / TUBE, tape speed next to it in TAPE, DRIVE / WARMTH / MIX / OUTPUT. WARMTH means
+    something different per mode, its tooltip follows the mode. The gear opens the window with the live pictures. */
+class SaturationUnit final : public juce::Component, private juce::Timer
+{
+public:
+    SaturationUnit (UiContext& c, ChannelFx& s, SaturationFx& f, const juce::String& title)
+        : section (title, theme::fxSaturation), ctx (c), strip (s), fx (f),
+          on (c, *f.on, "ON", theme::fxSaturation),
+          mode (c, *f.mode, theme::fxSaturation, { "CLEAN", "TAPE", "TUBE" }),
+          speed (c, *f.speed, theme::fxSaturation, { "7.5", "15", "30" }),
+          drive (c, *f.drive, "DRIVE", theme::fxSaturation),
           warmth (c, *f.warmth, "WARMTH", theme::fxSaturation), mix (c, *f.mix, "MIX", theme::fxSaturation),
           output (c, *f.output, "OUTPUT", theme::fxSaturation)
     {
         addAndMakeVisible (section);
-        for (juce::Component* x : std::initializer_list<juce::Component*> { &on, &drive, &warmth, &mix, &output }) section.addAndMakeVisible (x);
-        drive.setTooltip ("How hard the signal is driven into the soft curve: more = denser and more harmonics. Quiet parts keep their level");
-        warmth.setTooltip ("0 % = symmetric (odd harmonics, brighter), more = asymmetric like tape or tubes (even harmonics, warmer)");
+        for (juce::Component* x : std::initializer_list<juce::Component*> { &on, &mode, &speed, &drive, &warmth, &mix, &output }) section.addAndMakeVisible (x);
+        mode.setTooltip ("CLEAN: a neutral soft curve. TAPE: a tape machine (highs and transients saturate first and get softer, "
+                         "mostly 3rd harmonic, head bump in the bass). TUBE: a triode stage (warm 2nd harmonic, loud peaks bloom "
+                         "and sag, the output transformer thickens the bass). All without latency");
+        speed.setTooltip ("Tape speed in inches per second. 7.5: low head bump, dull top, saturates earliest. 15: the classic studio "
+                          "sound. 30: tight bass, bump higher up, open top, the cleanest");
         mix.setTooltip ("Blend of the dry and the saturated signal");
+        section.enableGear ([this, title] { ctx.openPanel (std::make_unique<satui::Panel> (ctx, fx), title + "  -  " + nameOf (ctx.engine, strip)); });
+        update();
+        startTimerHz (5);
     }
     void resized() override
     {
         section.setBounds (getLocalBounds());
         on.setBounds (section.headerSlot());
         auto cc = section.content();
-        rowLayout (cc.withSizeKeepingCentre (cc.getWidth(), 70), { &drive, &warmth, &mix, &output });
+        auto bar = cc.removeFromTop (20);
+        speed.setVisible (shownMode == dsp::SaturatorSettings::tape);
+        if (speed.isVisible())
+        {
+            speed.setBounds (bar.removeFromRight (bar.getWidth() * 2 / 5));
+            bar.removeFromRight (6);
+        }
+        mode.setBounds (bar);
+        cc.removeFromTop (4);
+        rowLayout (cc.withSizeKeepingCentre (cc.getWidth(), juce::jmin (70, cc.getHeight())), { &drive, &warmth, &mix, &output });
     }
 
     Section section;
+
+private:
+    void timerCallback() override { update(); }
+    void update()
+    {
+        const int m = juce::roundToInt (fx.mode->get());
+        if (m == shownMode) return;
+        shownMode = m;
+        if (m == dsp::SaturatorSettings::tape)
+        {
+            drive.setTooltip ("How hot the tape is hit: at 0 dB a -6 dBFS tone reaches the tape's limit (3 % distortion). Highs "
+                              "saturate first. Quiet parts keep their level");
+            warmth.setTooltip ("More head bump in the bass and a darker top (like an older machine). 30 % = the machine as specified");
+        }
+        else if (m == dsp::SaturatorSettings::tube)
+        {
+            drive.setTooltip ("How hard the tube is driven: more = denser, more harmonics, loud peaks bloom. Quiet parts keep their level");
+            warmth.setTooltip ("Operating point of the tube: more = more 2nd harmonic and earlier, asymmetric clipping (warmer)");
+        }
+        else
+        {
+            drive.setTooltip ("How hard the signal is driven into the soft curve: more = denser and more harmonics. Quiet parts keep their level");
+            warmth.setTooltip ("0 % = symmetric (odd harmonics, brighter), more = asymmetric (even harmonics, warmer)");
+        }
+        resized();
+    }
+
+    UiContext& ctx;
+    ChannelFx& strip;
+    SaturationFx& fx;
     Toggle on;
+    ChoiceSegments mode, speed;
     Knob drive, warmth, mix, output;
+    int shownMode = -1;
+};
+
+//==============================================================================
+// De-Esser (27.11., like Pro-DS, only what is needed): THRESHOLD / RANGE / meter in the block, the rest in the window.
+namespace dsui
+{
+/** The scrolling waveform of the window (like Pro-DS): the signal (grey), what the de-esser removes (in its colour),
+    the reduction hanging from the top, the level of the sibilance band (thin line) and the threshold (dashed, drag
+    it). Vertical axis in dB (-60 dB at the centre line, 0 dBFS at the edges). Reads DeEsserScope, which the audio
+    thread fills only while this view exists. */
+class Scope final : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
+{
+public:
+    explicit Scope (DeEsserFx& f) : fx (f)
+    {
+        fx.scope->views.fetch_add (1);
+        startTimerHz (30);
+        setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
+        setTooltip ("Grey: the signal. Coloured: what the de-esser removes. Thin line: level of the 's' band. "
+                    "Dashed: THRESHOLD (drag it, double-click = default). Top: the reduction");
+    }
+    ~Scope() override { fx.scope->views.fetch_sub (1); }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat();
+        const float corner = theme::deep() ? 3.0f : 6.0f;
+        g.setColour (theme::bg.withAlpha (theme::light() ? 0.35f : 0.55f));
+        g.fillRoundedRectangle (r, corner);
+        plot = r.reduced (8.0f, 6.0f);
+        const float mid = plot.getCentreY(), half = plot.getHeight() * 0.5f;
+        auto h = [half] (float a) { return half * juce::jlimit (0.0f, 1.0f, (gainToDb (a) + kSpanDb) / kSpanDb); };
+
+        // Grid: -12 / -24 / -36 / -48 dB.
+        g.setColour (theme::outline.withAlpha (0.35f));
+        for (float db = -12.0f; db > -kSpanDb; db -= 12.0f)
+        {
+            const float o = half * (db + kSpanDb) / kSpanDb;
+            g.drawHorizontalLine ((int) (mid - o), plot.getX(), plot.getRight());
+            g.drawHorizontalLine ((int) (mid + o), plot.getX(), plot.getRight());
+        }
+        g.setColour (theme::outline.withAlpha (0.6f));
+        g.drawHorizontalLine ((int) mid, plot.getX(), plot.getRight());
+
+        const auto& sc = *fx.scope;
+        const uint32_t written = sc.written.load (std::memory_order_acquire);
+        const int count = (int) juce::jmin<uint32_t> (written, (uint32_t) kShown);
+        const float dx = plot.getWidth() / (float) kShown;
+        const bool on = fx.on->isOn();
+        const auto col = on ? theme::fxDeEsser : theme::textFaint;
+        auto xOf = [&] (int i) { return plot.getRight() - (float) (count - i) * dx; };   // newest at the right
+        auto at = [&] (int i, dsp::DeEsserScope::Field f) { return sc.get (written - (uint32_t) count + (uint32_t) i, f); };
+        if (count > 1)
+        {
+            // Symmetric shapes: the signal, then what is removed on top. The removed part is drawn as its share of the
+            // signal (removed / signal of the column x the signal's height): on the dB axis it would look almost as big
+            // as the signal even at a few dB of reduction.
+            auto shape = [&] (bool removedPart)
+            {
+                auto height = [&] (int i)
+                {
+                    const float in = at (i, dsp::DeEsserScope::in);
+                    const float hh = h (in);
+                    return removedPart ? hh * juce::jlimit (0.0f, 1.0f, at (i, dsp::DeEsserScope::removed) / juce::jmax (1.0e-9f, in)) : hh;
+                };
+                juce::Path p;
+                p.startNewSubPath (xOf (0), mid - height (0));
+                for (int i = 1; i < count; ++i) p.lineTo (xOf (i), mid - height (i));
+                for (int i = count - 1; i >= 0; --i) p.lineTo (xOf (i), mid + height (i));
+                p.closeSubPath();
+                return p;
+            };
+            g.setColour (theme::text.withAlpha (theme::light() ? 0.22f : 0.18f));
+            g.fillPath (shape (false));
+            g.setColour (col.withAlpha (0.85f));
+            g.fillPath (shape (true));
+
+            // Level of the sibilance band (what THRESHOLD is compared with), upper half only.
+            juce::Path lvl;
+            lvl.startNewSubPath (xOf (0), mid - h (at (0, dsp::DeEsserScope::level)));
+            for (int i = 1; i < count; ++i) lvl.lineTo (xOf (i), mid - h (at (i, dsp::DeEsserScope::level)));
+            g.setColour (theme::text.withAlpha (0.5f));
+            g.strokePath (lvl, juce::PathStrokeType (1.0f));
+
+            // Reduction, hanging from the top (0 .. max (12, RANGE) dB over a third of the height).
+            const float grMax = juce::jmax (12.0f, fx.range->get());
+            juce::Path gr;
+            gr.startNewSubPath (xOf (0), plot.getY());
+            for (int i = 0; i < count; ++i)
+                gr.lineTo (xOf (i), plot.getY() + plot.getHeight() * 0.33f * juce::jmin (1.0f, at (i, dsp::DeEsserScope::gr) / grMax));
+            gr.lineTo (xOf (count - 1), plot.getY());
+            gr.closeSubPath();
+            g.setColour (col.withAlpha (0.35f));
+            g.fillPath (gr);
+        }
+
+        // Threshold (dashed) with its value.
+        const float ty = thresholdY();
+        juce::Path line;
+        line.startNewSubPath (plot.getX(), ty);
+        line.lineTo (plot.getRight(), ty);
+        juce::Path dashed;
+        const float dashes[] = { 5.0f, 4.0f };
+        juce::PathStrokeType (1.2f).createDashedStroke (dashed, line, dashes, 2);
+        g.setColour (dragging || hover ? theme::text : theme::text.withAlpha (0.75f));
+        g.fillPath (dashed);
+        g.setFont (theme::font (10.0f, true));
+        g.drawText ("THRESHOLD " + juce::String (fx.thr->get(), 1) + " dB", juce::Rectangle<float> (plot.getX() + 4.0f, ty - 15.0f, 160.0f, 13.0f),
+                    juce::Justification::centredLeft);
+        // Reduction now.
+        const float now = fx.gr.load();
+        g.setColour (now > 0.05f ? col : theme::textDim);
+        g.drawText (now > 0.05f ? "GR -" + juce::String (now, 1) + " dB" : juce::String ("GR 0 dB"), juce::Rectangle<float> (plot.getRight() - 84.0f, plot.getY() + 2.0f, 80.0f, 13.0f),
+                    juce::Justification::centredRight);
+        if (fx.audition->isOn())
+        {
+            g.setColour (theme::warn);
+            g.drawText ("AUDITION: you hear only what is removed", plot.withTrimmedTop (plot.getHeight() - 14.0f), juce::Justification::centred);
+        }
+    }
+
+    void mouseMove (const juce::MouseEvent& e) override { setHover (std::abs ((float) e.y - thresholdY()) < 8.0f); }
+    void mouseExit (const juce::MouseEvent&) override { setHover (false); }
+    void mouseDown (const juce::MouseEvent& e) override { dragging = true; drag (e); }
+    void mouseDrag (const juce::MouseEvent& e) override { drag (e); }
+    void mouseUp (const juce::MouseEvent&) override { dragging = false; repaint(); }
+    void mouseDoubleClick (const juce::MouseEvent&) override { fx.thr->reset(); }
+
+private:
+    static constexpr float kSpanDb = 60.0f;
+    static constexpr int kShown = 400;   // columns of ~10 ms: the last 4 s
+
+    void setHover (bool h) { if (h != hover) { hover = h; repaint(); } }
+    float thresholdY() const
+    {
+        const float half = plot.getHeight() * 0.5f;
+        return plot.getCentreY() - half * juce::jlimit (0.0f, 1.0f, (fx.thr->get() + kSpanDb) / kSpanDb);
+    }
+    void drag (const juce::MouseEvent& e)
+    {
+        const float half = juce::jmax (1.0f, plot.getHeight() * 0.5f);
+        const float db = juce::jlimit (-kSpanDb, 0.0f, ((plot.getCentreY() - (float) e.y) / half) * kSpanDb - kSpanDb);
+        fx.thr->set (std::round (db * 10.0f) / 10.0f);
+        repaint();
+    }
+    void timerCallback() override
+    {
+        const auto w = fx.scope->written.load (std::memory_order_relaxed);
+        const auto v = fx.thr->getVersion() * 31u + fx.range->getVersion() + fx.audition->getVersion() * 7u + fx.on->getVersion() * 13u;
+        if (w != shownCols || v != shownVersion) { shownCols = w; shownVersion = v; repaint(); }
+    }
+
+    DeEsserFx& fx;
+    juce::Rectangle<float> plot { 0, 0, 1, 1 };
+    uint32_t shownCols = 0, shownVersion = 0;
+    bool hover = false, dragging = false;
+};
+
+/** The window: waveform (+ AUDITION), detection, band, options. AUDITION switches off when the window closes
+    (a listening aid; left on it would silence the channel's voice without anyone seeing why). */
+class Panel final : public AdvancedPanel
+{
+public:
+    Panel (UiContext& c, DeEsserFx& f)
+        : fx (f), scope (f),
+          on (c, *f.on, "ON", theme::fxDeEsser), audition (c, *f.audition, "AUDITION", theme::warn),
+          mode (c, *f.mode, theme::fxDeEsser, { "SINGLE VOCAL", "ALLROUND" }),
+          thr (c, *f.thr, "THRESHOLD", theme::fxDeEsser), range (c, *f.range, "RANGE", theme::fxDeEsser),
+          band (c, *f.split, theme::fxDeEsser, { "SPLIT", "WIDE" }),
+          lo (c, *f.lo, "LOW", theme::fxDeEsser), hi (c, *f.hi, "HIGH", theme::fxDeEsser),
+          look (c, *f.look, theme::fxDeEsser, { "OFF", "1 MS", "2 MS", "3 MS" }),
+          link (c, *f.link, "STEREO LINK", theme::fxDeEsser)
+    {
+        showValues ({ &thr, &range, &lo, &hi });
+        for (juce::Component* k : std::initializer_list<juce::Component*> { &scope, &on, &audition, &mode, &thr, &range, &band, &lo, &hi, &look, &link, &info })
+            addAndMakeVisible (k);
+        audition.setTooltip ("Hear only what the de-esser removes (the 's' sounds): to find the right THRESHOLD and band");
+        mode.setTooltip ("SINGLE VOCAL: reacts only when the band is loud compared with the rest of the voice, so bright vowels "
+                         "stay bright, whatever the level (for one voice).\nALLROUND: the band level alone decides (instruments, mixes, "
+                         "several voices)");
+        thr.setTooltip ("Level of the 's' band where the reduction starts (the thin line in the waveform; drag the dashed line there too)");
+        range.setTooltip ("At most this much reduction");
+        band.setTooltip ("SPLIT: only the band from LOW to HIGH goes down, the rest of the voice stays (the most transparent).\n"
+                         "WIDE: the whole signal goes down during an 's' (gentler, more like an analogue de-esser)");
+        lo.setTooltip ("Where the 's' band starts (usually 4-8 kHz; deeper voices lower)");
+        hi.setTooltip ("Where the 's' band ends");
+        look.setTooltip ("Delays the audio a little so the reduction is in place when the 's' starts (cleaner, but this "
+                         "channel gets that much more latency). OFF = no latency");
+        link.setTooltip ("On: both channels are reduced together (the stereo image stays). Off: each channel on its own");
+        info.setText ("De-Esser\nTurns down sharp 's', 'sh' and 'z' sounds. It listens to the 's' band (LOW to HIGH) and reduces "
+                      "it while it is louder than THRESHOLD, by at most RANGE.\n\n"
+                      "Start with AUDITION on and lower THRESHOLD until you hear only the 's' sounds, then switch AUDITION off. "
+                      "The coloured part of the waveform is what is removed.");
+        setSize (780, 2 * kPad + 230 + kGap + kCardHeight + 28);
+    }
+    ~Panel() override { if (fx.audition->isOn()) fx.audition->set (0.0f); }
+
+    void resized() override
+    {
+        cards.clear();
+        auto r = getLocalBounds().reduced (kPad);
+        {
+            auto top = r.removeFromTop (230);
+            auto area = card (top, "Waveform");
+            on.setBounds (captionSlot (top, 44));
+            audition.setBounds (captionSlot (top, 84, 52));
+            info.setBounds (captionSlot (top, 20, 144).withSizeKeepingCentre (InfoButton::kSize, InfoButton::kSize));
+            scope.setBounds (area.reduced (0, 2));
+        }
+        r.removeFromTop (kGap);
+        const int h = kCardHeight + 28;
+        auto row = r.removeFromTop (h);
+        const int w = (row.getWidth() - 2 * kGap) / 3;
+        auto a = card (row.removeFromLeft (w), "Detection");
+        mode.setBounds (a.removeFromTop (22).withTrimmedTop (2));
+        a.removeFromTop (4);
+        rowLayout (a, { &thr, &range });
+        row.removeFromLeft (kGap);
+        auto b = card (row.removeFromLeft (w), "Band");
+        band.setBounds (b.removeFromTop (22).withTrimmedTop (2));
+        b.removeFromTop (4);
+        rowLayout (b, { &lo, &hi });
+        row.removeFromLeft (kGap);
+        auto c = card (row, "Options");
+        c.removeFromTop (2);
+        auto lookRow = c.removeFromTop (40);
+        lookCaption = lookRow.removeFromTop (16);
+        look.setBounds (lookRow.withSizeKeepingCentre (lookRow.getWidth(), 22));
+        c.removeFromTop (10);
+        link.setBounds (c.removeFromTop (22).withWidth (juce::jmin (c.getWidth(), 150)));
+    }
+
+    void paintOverChildren (juce::Graphics& g) override
+    {
+        g.setColour (theme::textDim);
+        g.setFont (theme::font (10.0f, true));
+        g.drawText ("LOOKAHEAD", lookCaption, juce::Justification::centredLeft);
+        if (fx.look->get() > 0.5f)
+        {
+            g.setFont (theme::font (10.0f));
+            g.drawText ("+" + juce::String (juce::roundToInt (fx.look->get())) + " ms latency", lookCaption, juce::Justification::centredRight);
+        }
+    }
+
+private:
+    void tick() override
+    {
+        if (const auto v = fx.look->getVersion(); v != lookVersion) { lookVersion = v; repaint (lookCaption); }
+    }
+
+    DeEsserFx& fx;
+    Scope scope;
+    Toggle on, audition;
+    ChoiceSegments mode;
+    Knob thr, range;
+    ChoiceSegments band;
+    Knob lo, hi;
+    ChoiceSegments look;
+    Switch link;
+    InfoButton info;
+    juce::Rectangle<int> lookCaption;
+    uint32_t lookVersion = 0;
+};
+} // namespace dsui
+
+class DeEsserUnit final : public juce::Component
+{
+public:
+    DeEsserUnit (UiContext& c, ChannelFx& s, DeEsserFx& f, const juce::String& title)
+        : ctx (c), strip (s), fx (f), section (title, theme::fxDeEsser),
+          on (c, *f.on, "ON", theme::fxDeEsser), thr (c, *f.thr, "THRESH", theme::fxDeEsser),
+          range (c, *f.range, "RANGE", theme::fxDeEsser),
+          gr ([this] { return fx.gr.load() / juce::jmax (6.0f, fx.range->get()); }, theme::fxDeEsser, "GR")
+    {
+        addAndMakeVisible (section);
+        for (juce::Component* k : std::initializer_list<juce::Component*> { &on, &thr, &range, &gr }) section.addAndMakeVisible (k);
+        thr.setTooltip ("Level of the 's' band where the reduction starts: lower = more 's' sounds are turned down");
+        range.setTooltip ("At most this much reduction");
+        gr.setBallistics (0.01f, 0.12f);
+        section.enableGear ([this, title] { ctx.openPanel (std::make_unique<dsui::Panel> (ctx, fx), title + "  -  " + nameOf (ctx.engine, strip)); });
+    }
+    void resized() override
+    {
+        section.setBounds (getLocalBounds());
+        on.setBounds (section.headerSlot());
+        auto cc = section.content();
+        gr.setBounds (cc.removeFromBottom (12));
+        rowLayout (cc.withSizeKeepingCentre (cc.getWidth(), 70), { &thr, &range });
+    }
+
+    UiContext& ctx;
+    ChannelFx& strip;
+    DeEsserFx& fx;
+    Section section;
+    Toggle on;
+    Knob thr, range;
+    LiveBar gr;
+};
+
+//==============================================================================
+// Reverb (26.11.): four spaces, DECAY / TONE / MIX in the block, the rest in the window.
+namespace rvui
+{
+/** Picture of the reverb's envelope (level over time): pre-delay gap, build-up (diffusion), the decay of the mids
+    (filled) and of the highs (line, shorter with a darker TONE). Drawn from the parameters (no audio): repaints only
+    when one of them changes (checked 10 Hz). */
+class Envelope final : public juce::Component, private juce::Timer
+{
+public:
+    Envelope (ReverbFx& f, bool large) : fx (f), big (large)
+    {
+        setInterceptsMouseClicks (false, false);
+        startTimerHz (10);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat();
+        const float corner = theme::deep() ? 3.0f : 6.0f;
+        g.setColour (theme::bg.withAlpha (theme::light() ? 0.35f : 0.55f));
+        g.fillRoundedRectangle (r, corner);
+        const auto plot = r.reduced (big ? 10.0f : 6.0f, big ? 8.0f : 5.0f);
+        const auto s = fx.settings();
+        const bool on = fx.on->isOn();
+        const auto c = on ? theme::fxReverb : theme::textFaint;
+        const double pre = s.preDelayMs * 0.001;
+        const double build = dsp::Reverb::buildUpMs (s.space, s.size) * 0.001 * 0.6;
+        const double rt = s.decayS;
+        const double rtHigh = rt * dsp::Reverb::highDecayRatio (s.space, s.tone);
+        // Time axis: the whole decay of the mids (to -60 dB) plus a little; at least 0.5 s.
+        const double tMax = juce::jmax (0.5, (pre + build + rt) * 1.1);
+        auto x = [&] (double t) { return plot.getX() + (float) (t / tMax) * plot.getWidth(); };
+        auto y = [&] (double db) { return plot.getY() + (float) (juce::jlimit (0.0, 60.0, -db) / 60.0) * plot.getHeight(); };
+        // Grid: -20 / -40 dB, seconds.
+        g.setColour (theme::outline.withAlpha (0.5f));
+        for (double db : { -20.0, -40.0 }) g.drawHorizontalLine ((int) y (db), plot.getX(), plot.getRight());
+        if (big)
+        {
+            g.setFont (theme::font (9.5f));
+            const double step = tMax > 12 ? 4.0 : tMax > 6 ? 2.0 : tMax > 2.5 ? 1.0 : tMax > 1.2 ? 0.5 : 0.2;
+            for (double t = step; t < tMax; t += step)
+            {
+                g.setColour (theme::outline.withAlpha (0.35f));
+                g.drawVerticalLine ((int) x (t), plot.getY(), plot.getBottom());
+                g.setColour (theme::textFaint);
+                g.drawText (juce::String (t, step < 1.0 ? 1 : 0) + " s", juce::Rectangle<float> (x (t) - 20.0f, plot.getBottom() - 12.0f, 40.0f, 12.0f), juce::Justification::centred);
+            }
+        }
+        // Mids: silence until the pre-delay, build-up to full, then -60 dB per DECAY.
+        auto curve = [&] (double decay)
+        {
+            juce::Path p;
+            p.startNewSubPath (x (pre), y (-60.0));
+            p.lineTo (x (pre + build), y (0.0));
+            p.lineTo (x (juce::jmin (tMax, pre + build + decay)), y (-60.0 * juce::jmin (1.0, (tMax - pre - build) / decay)));
+            return p;
+        };
+        auto mids = curve (rt);
+        auto fill = mids;
+        fill.lineTo (x (juce::jmin (tMax, pre + build + rt)), y (-60.0));
+        fill.closeSubPath();
+        g.setColour (c.withAlpha (on ? 0.22f : 0.12f));
+        g.fillPath (fill);
+        g.setColour (c);
+        g.strokePath (mids, juce::PathStrokeType (big ? 2.0f : 1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        // Highs: same build-up, faster decay.
+        g.setColour (theme::text.withAlpha (on ? 0.55f : 0.3f));
+        g.strokePath (curve (rtHigh), juce::PathStrokeType (1.0f));
+        // Labels.
+        g.setFont (theme::font (big ? 11.0f : 10.0f, true));
+        g.setColour (on ? theme::text : theme::textDim);
+        const auto label = plot.withTrimmedLeft (plot.getWidth() * 0.35f).removeFromTop (14.0f);
+        g.drawText (juce::String (rt, rt < 10.0 ? 1 : 0) + " s", label, juce::Justification::centredRight);
+        if (big)
+        {
+            g.setFont (theme::font (10.0f));
+            g.setColour (theme::textDim);
+            g.drawText ("highs " + juce::String (rtHigh, rtHigh < 10.0 ? 1 : 0) + " s", label.translated (0.0f, 15.0f), juce::Justification::centredRight);
+            if (pre > 0.0005)
+                g.drawText ("pre-delay " + juce::String (juce::roundToInt (pre * 1000.0)) + " ms", label.translated (0.0f, 29.0f), juce::Justification::centredRight);
+        }
+    }
+
+private:
+    void timerCallback() override
+    {
+        uint32_t v = 0;
+        for (auto* p : { fx.on, fx.space, fx.decay, fx.tone, fx.preDelay, fx.size }) v = v * 31u + p->getVersion();
+        if (v != shown) { shown = v; repaint(); }
+    }
+
+    ReverbFx& fx;
+    bool big;
+    uint32_t shown = 0;
+};
+
+juce::String spaceTip()
+{
+    juce::String tip = "The kind of space:";
+    for (int s = 0; s < dsp::ReverbSettings::numSpaces; ++s)
+        tip << "\n" << dsp::Reverb::spaceNames()[s] << ": " << dsp::Reverb::spaceHint (s);
+    return tip;
+}
+
+const juce::StringArray kSpaceLabels { "AMBIENCE", "ROOM", "HALL", "PLATE" };
+
+/** The window: every setting of one reverb. */
+class Panel final : public AdvancedPanel
+{
+public:
+    Panel (UiContext& c, ReverbFx& f)
+        : fx (f), envelope (f, true),
+          on (c, *f.on, "ON", theme::fxReverb),
+          space (c, *f.space, theme::fxReverb, kSpaceLabels),
+          size (c, *f.size, "SIZE", theme::fxReverb), preDelay (c, *f.preDelay, "PRE-DELAY", theme::fxReverb),
+          decay (c, *f.decay, "DECAY", theme::fxReverb), tone (c, *f.tone, "TONE", theme::fxReverb),
+          motion (c, *f.motion, "MOTION", theme::fxReverb),
+          lowCut (c, *f.lowCut, "LOW CUT", theme::fxReverb), highCut (c, *f.highCut, "HIGH CUT", theme::fxReverb),
+          width (c, *f.width, "WIDTH", theme::fxReverb), mix (c, *f.mix, "MIX", theme::fxReverb)
+    {
+        showValues ({ &size, &preDelay, &decay, &tone, &motion, &lowCut, &highCut, &width, &mix });
+        for (juce::Component* k : std::initializer_list<juce::Component*> { &envelope, &on, &space, &size, &preDelay, &decay, &tone, &motion,
+                                                                           &lowCut, &highCut, &width, &mix, &info })
+            addAndMakeVisible (k);
+        space.setTooltip (spaceTip());
+        size.setTooltip ("How big the space is: longer distances between the reflections, a slower build-up. Independent of DECAY");
+        preDelay.setTooltip ("Gap before the reverb starts: keeps a voice or an instrument clear in front of its reverb");
+        decay.setTooltip ("How long the reverb rings (time to fade by 60 dB, for the mids)");
+        tone.setTooltip ("Dark = the highs die away fast (warm, far away), bright = they ring nearly as long as the mids (airy, like a plate)");
+        motion.setTooltip ("Slow movement inside the reverb: a smooth, lively tail instead of a metallic ring. 50 % = the usual for this space, 0 = still");
+        lowCut.setTooltip ("Removes the lows before the reverb (only from the reverb, not from the dry signal): less mud");
+        highCut.setTooltip ("Removes the highs before the reverb (only from the reverb): less hiss and sibilance in the tail");
+        width.setTooltip ("Stereo width of the reverb: 0 % = mono, 100 % = natural, more = wider");
+        mix.setTooltip ("How much reverb: up to 50 % the dry signal stays at full level and the reverb comes in, above 50 % the dry "
+                        "signal goes down (100 % = only the reverb, e.g. on an output used as a reverb return)");
+        info.setText ("Reverb\nA dense diffuser builds up the early sound, a feedback network of eight delay lines makes the tail. "
+                      "Its highs and lows decay at their own speed, and slow movement keeps it from ringing.\n\n"
+                      "Start with the space and DECAY, then MIX. TONE makes it warmer or brighter; LOW CUT keeps the bass clean.");
+        setSize (780, 2 * kPad + 2 * kCardHeight + kGap + 110);
+    }
+
+    void resized() override
+    {
+        cards.clear();
+        auto r = getLocalBounds().reduced (kPad);
+        {
+            auto top = r.removeFromTop (kCardHeight + 110);
+            const auto left = top.removeFromLeft (300);
+            auto sp = card (left, "Space");
+            on.setBounds (captionSlot (left, 44));
+            info.setBounds (captionSlot (left, 20, 52).withSizeKeepingCentre (InfoButton::kSize, InfoButton::kSize));
+            space.setBounds (sp.removeFromTop (22).withTrimmedTop (2));
+            sp.removeFromTop (6);
+            hintArea = sp.removeFromTop (34);
+            rowLayout (sp.withSizeKeepingCentre (sp.getWidth(), juce::jmin (sp.getHeight(), kKnobs)), { &size, &preDelay });
+            top.removeFromLeft (kGap);
+            envelope.setBounds (card (top, "Envelope").reduced (0, 2));
+        }
+        r.removeFromTop (kGap);
+        const int w = (r.getWidth() - 2 * kGap) / 3;
+        auto a = r.removeFromLeft (w);
+        rowLayout (card (a, "Decay"), { &decay, &tone, &motion });
+        r.removeFromLeft (kGap);
+        auto b = r.removeFromLeft (w);
+        rowLayout (card (b, "Filter (reverb only)"), { &lowCut, &highCut, &width });
+        r.removeFromLeft (kGap);
+        rowLayout (card (r, "Output").withSizeKeepingCentre (110, kKnobs), { &mix });
+    }
+
+    void paintOverChildren (juce::Graphics& g) override
+    {
+        g.setColour (theme::textDim);
+        g.setFont (theme::font (11.0f));
+        g.drawFittedText (dsp::Reverb::spaceHint (juce::roundToInt (fx.space->get())), hintArea, juce::Justification::centredLeft, 2, 1.0f);
+    }
+
+private:
+    void tick() override
+    {
+        if (const auto v = fx.space->getVersion(); v != spaceVersion) { spaceVersion = v; repaint (hintArea); }
+    }
+
+    ReverbFx& fx;
+    Envelope envelope;
+    Toggle on;
+    ChoiceSegments space;
+    Knob size, preDelay, decay, tone, motion, lowCut, highCut, width, mix;
+    InfoButton info;
+    juce::Rectangle<int> hintArea;
+    uint32_t spaceVersion = 0;
+};
+} // namespace rvui
+
+class ReverbUnit final : public juce::Component
+{
+public:
+    ReverbUnit (UiContext& c, ChannelFx& s, ReverbFx& f, const juce::String& title)
+        : ctx (c), strip (s), fx (f), section (title, theme::fxReverb), envelope (f, false),
+          on (c, *f.on, "ON", theme::fxReverb),
+          space (c, *f.space, theme::fxReverb, rvui::kSpaceLabels),
+          decay (c, *f.decay, "DECAY", theme::fxReverb), tone (c, *f.tone, "TONE", theme::fxReverb),
+          mix (c, *f.mix, "MIX", theme::fxReverb)
+    {
+        addAndMakeVisible (section);
+        for (juce::Component* x : std::initializer_list<juce::Component*> { &on, &space, &envelope, &decay, &tone, &mix }) section.addAndMakeVisible (x);
+        space.setTooltip (rvui::spaceTip());
+        decay.setTooltip ("How long the reverb rings");
+        tone.setTooltip ("Dark (highs fade fast) .. bright (highs ring long)");
+        mix.setTooltip ("How much reverb (up to 50 % the dry signal stays at full level)");
+        section.enableGear ([this, title] { open (title); });
+        section.setInterceptsMouseClicks (false, true);   // clicks on the picture reach mouseUp below
+    }
+
+    Section& getSection() noexcept { return section; }
+
+    void resized() override
+    {
+        section.setBounds (getLocalBounds());
+        on.setBounds (section.headerSlot());
+        auto cc = section.content();
+        space.setBounds (cc.removeFromTop (20));
+        cc.removeFromTop (6);
+        const int kh = juce::jmin (cc.getHeight(), 70);
+        auto knobs = cc.removeFromBottom (kh);
+        cc.removeFromBottom (4);
+        envelope.setBounds (cc);
+        rowLayout (knobs, { &decay, &tone, &mix });
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override { if (e.mods.isPopupMenu() && section.onMenu) section.onMenu(); }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        // A click on the picture opens the window (like the headphone curve).
+        if (e.mouseWasClicked() && ! e.mods.isPopupMenu() && envelope.getBounds().contains (e.getEventRelativeTo (&section).getPosition()))
+            open (section.title);
+    }
+
+private:
+    void open (const juce::String& title)
+    {
+        ctx.openPanel (std::make_unique<rvui::Panel> (ctx, fx), title + "  -  " + nameOf (ctx.engine, strip));
+    }
+
+    UiContext& ctx;
+    ChannelFx& strip;
+    ReverbFx& fx;
+    Section section;
+    rvui::Envelope envelope;
+    Toggle on;
+    ChoiceSegments space;
+    Knob decay, tone, mix;
 };
 
 //==============================================================================
@@ -3643,9 +4991,25 @@ std::unique_ptr<BuiltUnit> makeBuiltinUnit (UiContext& ctx, int channel, Fx f, i
             }
             case Fx::saturation:
             {
-                auto s = std::make_unique<SaturationUnit> (ctx, e.fxOf (channel).saturations[(size_t) k], title);
+                auto s = std::make_unique<SaturationUnit> (ctx, e.fxOf (channel), e.fxOf (channel).saturations[(size_t) k], title);
                 sec = &s->section;
                 u.width = 250;
+                u.comp = std::move (s);
+                break;
+            }
+            case Fx::reverb:
+            {
+                auto s = std::make_unique<ReverbUnit> (ctx, e.fxOf (channel), e.fxOf (channel).reverbs[(size_t) k], title);
+                sec = &s->getSection();
+                u.width = 280;
+                u.comp = std::move (s);
+                break;
+            }
+            case Fx::deesser:
+            {
+                auto s = std::make_unique<DeEsserUnit> (ctx, e.fxOf (channel), e.fxOf (channel).deessers[(size_t) k], title);
+                sec = &s->section;
+                u.width = 190;
                 u.comp = std::move (s);
                 break;
             }
@@ -3665,30 +5029,76 @@ std::unique_ptr<BuiltUnit> makeBuiltinUnit (UiContext& ctx, int channel, Fx f, i
     return made;
 }
 
-/** A plugin in the effect chain: name, vendor, bypass / edit / remove; drag the card to move it. */
+void drawPluginPlate (juce::Graphics&, juce::Rectangle<float>, juce::Colour, const juce::String& vendor, const juce::String& facts, bool hover);
+juce::String pluginFacts (int ins, int outs, bool midi, double latencyMs);
+
+/** A plugin in the effect chain, built like the built-in blocks (26.11., wish of the user: "the same style"): a Section
+    with the plugin's name as title in the channel's colour, a VST3 / INSTRUMENT tag, the expand symbol (opens the
+    plugin's editor), the ON switch (bypass) and the trash can, drag by the header like every block. Inside a plate
+    with the maker and what the plugin has (channels, MIDI, latency); clicking the plate opens the editor too,
+    dragging it moves the block. */
 class PluginCard final : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     PluginCard (PluginSlot& s, juce::Colour a);
     void refresh();
-    void paint (juce::Graphics&) override;
     void resized() override;
-    void mouseDown (const juce::MouseEvent& e) override;
-    void mouseDrag (const juce::MouseEvent& e) override;
-    void mouseUp (const juce::MouseEvent& e) override;
-    void mouseDoubleClick (const juce::MouseEvent&) override { openEditor(); }
     void openEditor();
+    /** Width the block wants: room for its title, between the narrowest and the widest plugin block. */
+    int preferredWidth() const { return juce::jlimit (200, 260, section.minimumWidth()); }
 
-    std::function<void (const juce::MouseEvent&)> onDrag;
-    std::function<void()> onDrop, onRemove, onMenu;
-    bool dragging = false, selected = false;
+    Section section;
 
 private:
+    /** ON / OFF of the plugin (its bypass flag; not a parameter, so not MIDI-learnable): drawn like a block's ON toggle. */
+    struct Switch final : juce::Component, juce::SettableTooltipClient
+    {
+        std::function<bool()> isOn;
+        std::function<void()> onClick;
+        juce::Colour colour;
+        bool hover = false;
+        void paint (juce::Graphics& g) override
+        {
+            auto r = getLocalBounds().toFloat().reduced (1.0f);
+            const bool on = isOn && isOn();
+            if (theme::deep())
+            {
+                const float h = juce::jmin (18.0f, r.getHeight());
+                auto line = r.withSizeKeepingCentre (r.getWidth(), h);
+                theme::drawSwitch (g, line.withLeft (line.getRight() - h * 1.8f), on ? 1.0f : 0.0f, colour, hover, true);
+                return;
+            }
+            g.setColour ((hover ? theme::raised.brighter (0.08f) : theme::raised).interpolatedWith (colour, on ? 1.0f : 0.0f));
+            g.fillRoundedRectangle (r, 5.0f);
+            if (! on) { g.setColour (theme::outline); g.drawRoundedRectangle (r, 5.0f, 1.0f); }
+            g.setColour (on ? theme::bg : theme::textDim);
+            g.setFont (theme::font (juce::jmin (11.5f, r.getHeight() * 0.6f), true));
+            g.drawText ("ON", r, juce::Justification::centred);
+        }
+        void mouseUp (const juce::MouseEvent& e) override { if (e.mouseWasClicked() && ! e.mods.isPopupMenu() && onClick) onClick(); }
+        void mouseEnter (const juce::MouseEvent&) override { hover = true; repaint(); }
+        void mouseExit (const juce::MouseEvent&) override  { hover = false; repaint(); }
+    };
+
+    /** The plate inside the block: maker, what the plugin has, "click to open". */
+    struct Plate final : juce::Component, juce::SettableTooltipClient
+    {
+        explicit Plate (PluginCard& c) : card (c) { setMouseCursor (juce::MouseCursor::PointingHandCursor); }
+        void paint (juce::Graphics& g) override;
+        void mouseDown (const juce::MouseEvent& e) override;
+        void mouseDrag (const juce::MouseEvent& e) override;
+        void mouseUp (const juce::MouseEvent& e) override;
+        void mouseEnter (const juce::MouseEvent&) override { hover = true; repaint(); }
+        void mouseExit (const juce::MouseEvent&) override  { hover = false; repaint(); }
+        PluginCard& card;
+        juce::String vendor, facts;
+        bool hover = false;
+    };
+
     PluginSlot& slot;
     juce::Colour accent;
-    juce::String name, vendor;
-    Chip bypass { "ON" }, edit { "EDIT" };
-    TrashButton remove;
+    Switch bypass;
+    Plate plate { *this };
 };
 
 /** The effect chain of a channel (inspector): plugins and built-in effects side by side in processing order.
@@ -3967,7 +5377,6 @@ private:
         {
             const bool sel = isSelected (u.slot);
             if (u.section != nullptr && u.section->selected != sel) { u.section->selected = sel; u.section->repaint(); }
-            if (auto* card = dynamic_cast<PluginCard*> (u.comp.get()); card != nullptr && card->selected != sel) { card->selected = sel; card->repaint(); }
         }
         row.repaint();
     }
@@ -4005,8 +5414,25 @@ private:
         selection.clear();
         later ([v] (FxRack& r)
         {
-            for (auto it = v.rbegin(); it != v.rend(); ++it) clip::deleteBlock (r.ctx.engine, r.channel, *it);
+            r.removeBlocks (v);
         });
+    }
+
+    /** Removes blocks (slot indices) so that Ctrl+Z brings them back where they were: plugins with their state,
+        built-in effects as the same instance with their settings (26.11., wish of the user). */
+    void removeBlocks (std::vector<int> slots)
+    {
+        auto& e = ctx.engine;
+        juce::String what;
+        if (slots.size() == 1) what = blockName (slots[0]);
+        else what = juce::String ((int) slots.size()) + " effects";
+        if (ctx.undo != nullptr) ctx.undo->beginEdit();
+        auto removed = std::make_shared<clip::Removed> (clip::removeBlocks (e, channel, std::move (slots)));
+        if (removed->clip == nullptr || ctx.undo == nullptr) return;
+        const int ch = channel;
+        ctx.undo->addEdit ({ "Remove " + what + " (" + channelCode (ch) + ")",
+                             [&e, ch, removed] { clip::restoreBlocks (e, ch, *removed); },
+                             [&e, ch, removed] { clip::removeAgain (e, ch, *removed); } });
     }
 
     /** Inserts a clip's blocks (one block, a chain, a channel's chain) at index and selects them. */
@@ -4082,7 +5508,7 @@ private:
     /** Hooks a section header up to dragging / removing / the block menu of unit index i. */
     void chainControls (Section& s, int i)
     {
-        s.enableChainControls ([this, i] { later ([i] (FxRack& r) { clip::deleteBlock (r.ctx.engine, r.channel, i); }); });
+        s.enableChainControls ([this, i] { later ([i] (FxRack& r) { r.removeBlocks ({ i }); }); });
         s.onMenu = [this, i] { showBlockMenu (i); };
         s.grip.onDown = [this, &s] (const juce::MouseEvent& e) { grabX = e.getEventRelativeTo (s.getParentComponent()).getMouseDownX(); };
         s.grip.onDrag = [this, i] (const juce::MouseEvent& e) { unitDragged (i, e.getEventRelativeTo (&row).x - grabX); };
@@ -4120,11 +5546,9 @@ private:
             if (slot->isPlugin())
             {
                 auto card = std::make_unique<PluginCard> (*slot, colour);
-                card->onDrag = [this, i] (const juce::MouseEvent& ev) { unitDragged (i, ev.getEventRelativeTo (&row).x - ev.getMouseDownX()); };
-                card->onDrop = [this, i] { unitDropped (i); };
-                card->onRemove = [this, i] { later ([i] (FxRack& r) { r.chain.remove (i); }); };
-                card->onMenu = [this, i] { showBlockMenu (i); };
-                u.width = kCardWidth;
+                chainControls (card->section, i);   // drag, remove, menu: like every block
+                u.section = &card->section;
+                u.width = card->preferredWidth();
                 u.comp = std::move (card);
             }
             else
@@ -4305,12 +5729,14 @@ private:
             addClickableSubMenu (m, label, std::move (sub), add);
         }
         m.addSeparator();
-        m.addSectionHeader ("VST3 plugins");
-        std::map<juce::String, juce::PopupMenu> byVendor;
+        std::map<juce::String, juce::PopupMenu> byVendor, instruments;
         for (auto& d : ctx.engine.pluginHost.known.getTypes())
         {
-            if (d.isInstrument) continue;
-            auto create = [safe, d, index]
+            // Instruments (drum samplers, synths) only on inputs: they are played with the MIDI the input's source
+            // brings (source: MIDI) and go first in the chain, the channel's effects come after them.
+            if (d.isInstrument && ! (channel >= 0 && channel < kMaxInputs)) continue;
+            const int at0 = d.isInstrument && index < 0 ? 0 : index;
+            auto create = [safe, d, index = at0]
             {
                 if (safe == nullptr) return;
                 auto& eng = safe->ctx.engine;
@@ -4330,7 +5756,7 @@ private:
                 if (juce::isPositiveAndBelow (at, (int) safe->units.size()))
                     if (auto* card = dynamic_cast<PluginCard*> (safe->units[(size_t) at].comp.get())) card->openEditor();
             };
-            auto& vendorMenu = byVendor[d.manufacturerName.isEmpty() ? juce::String ("Unknown") : d.manufacturerName];
+            auto& vendorMenu = (d.isInstrument ? instruments : byVendor)[d.manufacturerName.isEmpty() ? juce::String ("Unknown") : d.manufacturerName];
             const auto ps = presets::forPlugin (d);
             if (ps.empty())
             {
@@ -4342,6 +5768,13 @@ private:
             for (auto& p : ps) sub.addItem (p.name, insertPreset (p));
             addClickableSubMenu (vendorMenu, d.name, std::move (sub), create);
         }
+        if (! instruments.empty())
+        {
+            m.addSectionHeader ("Instruments (played by MIDI)");
+            for (auto& [vendor, sub] : instruments)
+                m.addSubMenu (vendor, sub);
+        }
+        m.addSectionHeader ("VST3 plugins");
         for (auto& [vendor, sub] : byVendor)
             m.addSubMenu (vendor, sub);
         if (byVendor.empty())
@@ -4396,7 +5829,7 @@ private:
         m.addItem ("Cut   (Ctrl+X)", [this, i]
         {
             if (auto x = clip::copyBlock (ctx.engine, channel, i)) clip::toClipboard (*x);
-            later ([i] (FxRack& r) { clip::deleteBlock (r.ctx.engine, r.channel, i); });
+            later ([i] (FxRack& r) { r.removeBlocks ({ i }); });
         });
         m.addItem ("Paste" + (heldBlocks > 0 ? "  " + (heldBlocks > 1 ? juce::String (heldBlocks) + " effects" : heldName) + "  (after this)" : juce::String()),
                    heldBlocks > 0 && (clip::whatOf (held.get()) != clip::What::fx || clip::canInsertBlock (e, held.get(), channel)), false,
@@ -4405,7 +5838,7 @@ private:
             m.addItem ("Paste settings from the copied " + heldName,
                        [this, i] { later ([i] (FxRack& r) { if (auto x = clip::fromClipboard()) clip::pasteSettings (r.ctx.engine, r.channel, i, *x); }); });
         m.addItem ("Duplicate   (Ctrl+D)", canDuplicate, false, [this, i] { later ([i] (FxRack& r) { clip::duplicateBlock (r.ctx.engine, r.channel, i); r.selection = { i + 1 }; }); });
-        m.addItem ("Delete   (Del)", [this, i] { later ([i] (FxRack& r) { clip::deleteBlock (r.ctx.engine, r.channel, i); }); });
+        m.addItem ("Delete   (Del)", [this, i] { later ([i] (FxRack& r) { r.removeBlocks ({ i }); }); });
         m.addSeparator();
         m.addItem (isOn ? "Switch off (bypass)" : "Switch on", [this, i, isOn]
         {
@@ -4473,7 +5906,12 @@ private:
         });
         m.addItem ("Delete all effects", chain.size() > 0, false, [this]
         {
-            later ([] (FxRack& r) { while (r.chain.size() > 0) clip::deleteBlock (r.ctx.engine, r.channel, r.chain.size() - 1); });
+            later ([] (FxRack& r)
+            {
+                std::vector<int> all;
+                for (int k = 0; k < r.chain.size(); ++k) all.push_back (k);
+                r.removeBlocks (all);
+            });
         });
         m.addSeparator();
         m.addItem ("Save chain as preset...", chain.size() > 0, false, [this]
@@ -4572,100 +6010,126 @@ private:
     VBlank fadeVBlank { this, [this] (double t) { fadeFrame (t); } };
 };
 
-PluginCard::PluginCard (PluginSlot& s, juce::Colour a) : slot (s), accent (a)
+PluginCard::PluginCard (PluginSlot& s, juce::Colour a)
+    : section (s.instance->getName(), a), slot (s), accent (a)
 {
-    for (auto* b : { &bypass, &edit, (Chip*) &remove })
-    {
-        addAndMakeVisible (b);
-        b->showArrow = false;
-        b->centred = true;
-    }
+    addAndMakeVisible (section);
+    section.tag = s.description.isInstrument || s.instance->getTotalNumInputChannels() == 0 ? "INSTRUMENT" : "VST3";
+    section.enableGear ([this] { openEditor(); });
+    section.gear.setTooltip ("Open the plugin's window (or double-click the block)");
+    bypass.colour = a;
+    bypass.isOn = [this] { return ! slot.bypassed.load(); };
     bypass.onClick = [this] { slot.bypassed = ! slot.bypassed.load(); refresh(); };
-    edit.onClick   = [this] { openEditor(); };
-    remove.onClick = [this] { if (onRemove) onRemove(); };
-    bypass.setTooltip ("Bypass this plugin");
-    edit.setTooltip ("Open plugin editor");
-    remove.setTooltip ("Remove plugin");
-    setTooltip ("Drag to move it in the chain. Double-click: open the editor. Right-click: copy, cut, paste, duplicate, delete.");
-    setMouseCursor (juce::MouseCursor::DraggingHandCursor);
+    bypass.setTooltip ("Switch the plugin on / off (bypass)");
+    section.addAndMakeVisible (bypass);
+    section.addAndMakeVisible (plate);
+    plate.setTooltip ("Click: open the plugin's window. Drag: move it in the chain. Right-click: copy, cut, paste, duplicate, delete.");
     refresh();
 }
 
 void PluginCard::refresh()
 {
-    name = slot.instance->getName();
-    vendor = slot.description.manufacturerName;
-    bypass.text = slot.bypassed ? "OFF" : "ON";
-    bypass.active = ! slot.bypassed;
-    bypass.colour = slot.bypassed ? theme::textDim : accent;
-    repaint();
-}
-
-void PluginCard::paint (juce::Graphics& g)
-{
-    auto r = getLocalBounds().toFloat().reduced (3.0f);
-    if (dragging)
-        juce::DropShadow (juce::Colours::black.withAlpha (0.5f), 12, { 0, 3 }).drawForRectangle (g, r.toNearestInt());
-    const auto fill = dragging ? theme::raised.brighter (0.08f) : theme::panel2;
-    const auto line = dragging ? accent : bypass.active ? accent.withAlpha (0.45f) : theme::cardLine;
-    if (theme::deep())
-        theme::drawCard (g, r, fill, line, accent);
-    else
-    {
-        g.setColour (fill);
-        g.fillRoundedRectangle (r, 8.0f);
-        g.setColour (line);
-        g.drawRoundedRectangle (r, 8.0f, dragging ? 1.5f : 1.0f);
-    }
-
-    if (selected && ! dragging) drawSelectedCard (g, r, accent, theme::deep() ? 4.0f : 8.0f);
-    drawGrip (g, { r.getX() + 9.0f, r.getY() + 9.0f, 8.0f, 14.0f });
-    auto t = r.reduced (10.0f, 7.0f).withTrimmedLeft (14.0f);
-    g.setColour (theme::textFaint);
-    g.setFont (theme::font (11.0f, true));
-    g.drawText ("VST3", t.removeFromTop (16.0f), juce::Justification::centredLeft);
-    t.removeFromTop (4.0f);
-    g.setColour (theme::text);
-    g.setFont (theme::font (13.0f, true));
-    g.drawFittedText (name, t.removeFromTop (18.0f).toNearestInt(), juce::Justification::centredLeft, 1);
-    g.setColour (theme::textDim);
-    g.setFont (theme::font (11.0f));
-    g.drawFittedText (vendor, t.removeFromTop (15.0f).toNearestInt(), juce::Justification::centredLeft, 1);
+    auto& p = *slot.instance;
+    plate.vendor = slot.description.manufacturerName.isNotEmpty() ? slot.description.manufacturerName : juce::String ("Unknown maker");
+    const double lat = p.getSampleRate() > 0 ? 1000.0 * p.getLatencySamples() / p.getSampleRate() : 0.0;
+    plate.facts = pluginFacts (p.getTotalNumInputChannels(), p.getTotalNumOutputChannels(), p.acceptsMidi(), lat);
+    bypass.repaint();
+    plate.repaint();
 }
 
 void PluginCard::resized()
 {
-    auto r = getLocalBounds().reduced (12, 10).removeFromBottom (22);
-    remove.setBounds (r.removeFromRight (30));
-    r.removeFromRight (3);
-    rowLayout (r, { &bypass, &edit }, 3);
+    section.setBounds (getLocalBounds());
+    bypass.setBounds (section.headerSlot());
+    plate.setBounds (section.content().withTrimmedTop (2));
 }
 
-void PluginCard::mouseDown (const juce::MouseEvent& e)
+/** The faceplate inside a plugin block (also the picture dragged from the effect browser). */
+void drawPluginPlate (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour c, const juce::String& vendor,
+                      const juce::String& facts, bool hover)
 {
-    dragging = false;
-    if (e.mods.isPopupMenu() && onMenu) onMenu();
-}
+    // An inset faceplate, like the graph areas of the built-in blocks.
+    g.setColour (theme::bg.withAlpha (hover ? 0.32f : 0.45f));
+    g.fillRoundedRectangle (r, 6.0f);
+    g.setColour (hover ? c.withAlpha (0.55f) : theme::cardLine);
+    g.drawRoundedRectangle (r.reduced (0.5f), 6.0f, 1.0f);
 
-void PluginCard::mouseDrag (const juce::MouseEvent& e)
-{
-    if (e.mods.isPopupMenu()) return;
-    if (! dragging)
+    auto t = r.reduced (10.0f, 8.0f);
+    auto foot = t.removeFromBottom (18.0f);
+
+    // Middle: a plugin-window symbol in the colour, the maker, what it has.
+    const float textH = 16.0f + 15.0f, iconH = t.getHeight() > textH + 50.0f ? 26.0f : 0.0f;
+    auto mid = t.withSizeKeepingCentre (t.getWidth(), textH + (iconH > 0.0f ? iconH + 10.0f : 0.0f));
+    if (iconH > 0.0f)
     {
-        if (e.getDistanceFromDragStart() < 6) return;
-        dragging = true;
-        toFront (false);
-        repaint();
+        auto ic = mid.removeFromTop (iconH).withSizeKeepingCentre (iconH * 1.3f, iconH);
+        mid.removeFromTop (10.0f);
+        g.setColour (c.withAlpha (hover ? 0.9f : 0.6f));
+        g.drawRoundedRectangle (ic.reduced (0.75f), 4.0f, 1.5f);
+        g.fillRect (ic.reduced (0.75f).removeFromTop (5.0f).reduced (2.0f, 0.0f).withTrimmedTop (1.0f));
+        // two little sliders on the face
+        for (int k = 0; k < 2; ++k)
+        {
+            const float x = ic.getX() + ic.getWidth() * (0.36f + 0.28f * (float) k);
+            g.fillRect (x - 0.75f, ic.getY() + 9.0f, 1.5f, ic.getHeight() - 13.0f);
+            g.fillRoundedRectangle (x - 3.0f, ic.getY() + (k == 0 ? 12.0f : 16.0f), 6.0f, 3.0f, 1.0f);
+        }
     }
-    if (onDrag) onDrag (e);
+    g.setColour (theme::text.withAlpha (0.85f));
+    g.setFont (theme::font (12.0f, true));
+    g.drawFittedText (vendor, mid.removeFromTop (16.0f).toNearestInt(), juce::Justification::centred, 1);
+    g.setColour (theme::textFaint);
+    g.setFont (theme::font (10.5f));
+    g.drawFittedText (facts, mid.removeFromTop (15.0f).toNearestInt(), juce::Justification::centred, 1);
+
+    // Bottom: the expand symbol and "OPEN PLUGIN" (in the colour on hover).
+    g.setColour (hover ? c : theme::textFaint);
+    g.setFont (theme::font (10.5f, true));
+    const float s = 4.0f;
+    const float labelW = juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), "OPEN PLUGIN");
+    const float x0 = foot.getCentreX() - (2.0f * s + 8.0f + labelW) * 0.5f;
+    const auto ic = juce::Point<float> (x0 + s, foot.getCentreY());
+    juce::Path p;
+    p.startNewSubPath (ic.x - s, ic.y + s); p.lineTo (ic.x + s, ic.y - s);
+    p.startNewSubPath (ic.x + s - 3.0f, ic.y - s); p.lineTo (ic.x + s, ic.y - s); p.lineTo (ic.x + s, ic.y - s + 3.0f);
+    p.startNewSubPath (ic.x - s, ic.y + s - 3.0f); p.lineTo (ic.x - s, ic.y + s); p.lineTo (ic.x - s + 3.0f, ic.y + s);
+    g.strokePath (p, juce::PathStrokeType (1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.drawText ("OPEN PLUGIN", juce::Rectangle<float> (x0 + 2.0f * s + 8.0f, foot.getY(), labelW + 4.0f, foot.getHeight()), juce::Justification::centredLeft);
 }
 
-void PluginCard::mouseUp (const juce::MouseEvent&)
+/** "stereo  ·  MIDI  ·  3.2 ms latency" */
+juce::String pluginFacts (int ins, int outs, bool midi, double latencyMs)
 {
-    if (! dragging) return;
-    dragging = false;
-    repaint();
-    if (onDrop) onDrop();
+    juce::StringArray f;
+    if (ins == 0) f.add (juce::String (outs) + " out");
+    else f.add (ins == outs ? (ins == 1 ? juce::String ("mono") : ins == 2 ? juce::String ("stereo") : juce::String (ins) + " ch")
+                            : juce::String (ins) + " in / " + juce::String (outs) + " out");
+    if (midi) f.add ("MIDI");
+    if (latencyMs > 0.05) f.add (juce::String (latencyMs, 1) + " ms latency");
+    return f.joinIntoString (juce::String (juce::CharPointer_UTF8 ("  \xc2\xb7  ")));   // middle dot
+}
+
+void PluginCard::Plate::paint (juce::Graphics& g)
+{
+    drawPluginPlate (g, getLocalBounds().toFloat(), card.accent, vendor, facts, hover);
+}
+
+void PluginCard::Plate::mouseDown (const juce::MouseEvent& e)
+{
+    if (e.mods.isPopupMenu()) { if (card.section.onMenu) card.section.onMenu(); return; }
+    card.section.grip.mouseDown (e.getEventRelativeTo (&card.section.grip));
+}
+
+void PluginCard::Plate::mouseDrag (const juce::MouseEvent& e)
+{
+    card.section.grip.mouseDrag (e.getEventRelativeTo (&card.section.grip));
+}
+
+void PluginCard::Plate::mouseUp (const juce::MouseEvent& e)
+{
+    const bool moved = card.section.grip.dragging;
+    card.section.grip.mouseUp (e.getEventRelativeTo (&card.section.grip));
+    if (! moved && e.mouseWasClicked() && ! e.mods.isPopupMenu()) card.openEditor();
 }
 
 void PluginCard::openEditor()
@@ -5415,6 +6879,9 @@ std::unique_ptr<juce::Component> makeUtilityPanel (UiContext& c, UtilityFx& u) {
 std::unique_ptr<juce::Component> makeTransposePanel (UiContext& c, ChannelFx& s) { return std::make_unique<TransposePanel> (c, s.transpose); }
 std::unique_ptr<juce::Component> makeCompPanel (UiContext& c, CompFx& f) { return std::make_unique<CompPanel> (c, f); }
 std::unique_ptr<juce::Component> makeSidechainPanel (UiContext& c, int ch, SidechainFx& f) { return std::make_unique<scui::Panel> (c, ch, f); }
+std::unique_ptr<juce::Component> makeReverbPanel (UiContext& c, ReverbFx& f) { return std::make_unique<rvui::Panel> (c, f); }
+std::unique_ptr<juce::Component> makeDeEsserPanel (UiContext& c, DeEsserFx& f) { return std::make_unique<dsui::Panel> (c, f); }
+std::unique_ptr<juce::Component> makeSaturationPanel (UiContext& c, SaturationFx& f) { return std::make_unique<satui::Panel> (c, f); }
 std::unique_ptr<juce::Component> makeFxRack (UiContext& c, int channel, std::function<void()> scan)
 {
     return std::make_unique<FxRack> (c, channel, std::move (scan));
@@ -6794,6 +8261,34 @@ juce::Image renderFxBlock (UiContext& ctx, const juce::var& d, float pixelScale,
             g.drawFittedText (sub, t.removeFromTop (15.0f).toNearestInt(), juce::Justification::centredLeft, 1);
         }
     } card;
+    if (kind == "plugin")   // like the block it becomes (PluginCard)
+    {
+        juce::PluginDescription pd;
+        if (auto x = juce::XmlDocument::parse (d.getProperty ("plugin", {}).toString())) pd.loadFromXml (*x);
+        struct Block final : juce::Component
+        {
+            Block (const juce::String& name, juce::Colour c) : section (name, c), accent (c) { addAndMakeVisible (section); }
+            void resized() override { section.setBounds (getLocalBounds()); }
+            void paintOverChildren (juce::Graphics& g) override
+            {
+                const auto r = section.getBounds().getIntersection (section.content().withTrimmedTop (2)).toFloat();
+                drawPluginPlate (g, r, accent, vendor, facts, false);
+                auto sw = section.headerSlot().toFloat().reduced (1.0f);
+                const float h = juce::jmin (18.0f, sw.getHeight());
+                auto line = sw.withSizeKeepingCentre (sw.getWidth(), h);
+                if (theme::deep()) theme::drawSwitch (g, line.withLeft (line.getRight() - h * 1.8f), 1.0f, accent, false, true);
+            }
+            Section section;
+            juce::Colour accent;
+            juce::String vendor, facts;
+        } block (d.getProperty ("name", {}).toString(), colour);
+        block.section.tag = pd.isInstrument || pd.numInputChannels == 0 ? "INSTRUMENT" : "VST3";
+        block.section.enableGear ([] {});
+        block.section.enableChainControls ([] {});
+        block.vendor = pd.manufacturerName.isNotEmpty() ? pd.manufacturerName : juce::String ("Unknown maker");
+        block.facts = pluginFacts (pd.numInputChannels, pd.numOutputChannels, false, 0.0);
+        return snapshot (block, juce::jlimit (200, 260, block.section.minimumWidth()));
+    }
     card.accent = colour;
     card.name = d.getProperty ("name", {}).toString();
     if (kind == "plugin") { card.tag = "VST3"; }
@@ -6881,16 +8376,19 @@ void Inspector::paint (juce::Graphics& g)
     {
         g.setColour (theme::textFaint);
         g.setFont (theme::font (11.0f));
-        g.drawText (isBus ? "effects paused: output not heard" : "effects paused: channel not heard",
+        g.drawText (idleShown == 2 ? (isBus ? "effects paused: output device not connected" : "effects paused: device not connected")
+                                   : (isBus ? "effects paused: output not heard" : "effects paused: channel not heard"),
                     getLocalBounds().withLeft ((post != nullptr ? post->getRight() : bypass->getRight()) + 10).withY (bypass->getY()).withHeight (bypass->getHeight()),
                     juce::Justification::centredLeft, true);
     }
 }
 
-bool Inspector::channelIdle() const
+int Inspector::channelIdle() const
 {
-    if (current < 0 || current >= kRecorderSelect) return false;
-    return ctx.engine.fxOf (current).fxIdle.load (std::memory_order_relaxed);
+    if (current < 0 || current >= kRecorderSelect) return 0;
+    const auto& fx = ctx.engine.fxOf (current);
+    if (! fx.fxIdle.load (std::memory_order_relaxed)) return 0;
+    return fx.fxOffline.load (std::memory_order_relaxed) ? 2 : 1;
 }
 
 void Inspector::resized()
@@ -6903,7 +8401,7 @@ void Inspector::resized()
 void Inspector::updateMeters()
 {
     layoutHeader();
-    if (const bool idle = channelIdle(); idle != idleShown)
+    if (const int idle = channelIdle(); idle != idleShown)
     {
         idleShown = idle;
         repaint (getLocalBounds().removeFromTop (32));

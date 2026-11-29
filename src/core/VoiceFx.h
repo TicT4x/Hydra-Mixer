@@ -2,6 +2,8 @@
 #include "Dsp.h"
 #include "ParamEq.h"
 #include "MatchEq.h"
+#include <atomic>
+#include <complex>
 
 /** Voice effects: Saturation and Studio Voice (one knob that runs a whole vocal chain).
     All zero latency and allocation-free. Studio Voice is built from exactly the blocks a user gets when the effect
@@ -12,65 +14,742 @@ namespace hydra::dsp
 //==============================================================================
 struct SaturatorSettings
 {
+    enum Mode { clean, tape, tube, numModes };
+    enum Speed { ips7, ips15, ips30, numSpeeds };
     float driveDb = 6.0f;    // how hard the signal hits the curve
-    float warmth = 0.3f;     // 0..1: asymmetry (even harmonics, like tape / tubes); 0 = symmetric (odd harmonics)
+    float warmth = 0.3f;     // 0..1: CLEAN asymmetry, TAPE low end (head bump) + darker top, TUBE bias (2nd harmonic)
     float mix = 0.5f;        // 0..1 dry / saturated
     float outputDb = 0.0f;
+    int mode = clean;        // CLEAN (the soft curve of 26.11.), TAPE, TUBE (27.11.)
+    int speed = ips15;       // TAPE only: 7.5 / 15 / 30 ips
 };
 
-/** Soft saturation: a tanh-like curve, level-matched for small signals (only peaks get denser), optional asymmetry
-    with a DC blocker. No oversampling (zero latency); at voice levels and moderate drive the aliasing stays low. */
-struct Saturator
-{
-    float dcCoef = 0.999f;
-    float dcX[2] {}, dcY[2] {};
+/** Soft saturation, zero latency, level-matched for small signals (only peaks get denser).
 
+    How (26.11., after looking at how studio saturators do it):
+    - The clean signal passes untouched; only what the curve *adds* (the residual f(u) - g0 u: harmonics and the
+      compression of peaks) is mixed in. So quiet parts are bit-exact, MIX blends without combing, and every
+      filter below works on the distortion only.
+    - First-order antiderivative anti-aliasing (ADAA, Parker / Zavalishin / Le Bivic, DAFx 2016) instead of
+      oversampling: the curve is evaluated as (F(u[n]) - F(u[n-1])) / (u[n] - u[n-1]). Aliasing of a hard-driven
+      4.5 kHz tone drops by ~10 dB (HydraTests saturation) without latency; its half-sample delay and gentle top roll-off
+      only touch the residual (the harmonics get smoother, the dry path is not shifted). Side effect: very high
+      frequencies saturate less (at 10 kHz the residual is half a sample late and ~2 dB softer), like the shelf below.
+    - Highs are driven a little less (a first-order shelf, -4 dB above ~5 kHz, in front of the curve only): cymbals
+      and "s" do not fizz and alias less. Their level is untouched (the dry path carries them).
+    - WARMTH = bias into the curve (asymmetry, even harmonics like tape / tubes), with a DC blocker on the residual.
+    - Every setting glides over the block (no zipper noise when a knob or MIDI fader moves).
+    Curve: Padé tanh x (27 + x^2) / (27 + 9 x^2), C1 at +-3, antiderivative x^2 / 18 + 4/3 ln (x^2 + 3).
+    This is the CLEAN mode of Saturator (below). */
+struct CleanSaturator
+{
     void prepare (double sr)
     {
-        dcCoef = (float) std::exp (-juce::MathConstants<double>::twoPi * 8.0 / sr);
+        const double twoPi = juce::MathConstants<double>::twoPi;
+        dcCoef = std::exp (-twoPi * 8.0 / sr);
+        hpCoef = std::exp (-twoPi * juce::jmin (5000.0, 0.2 * sr) / sr);
         reset();
     }
-    void reset() noexcept { dcX[0] = dcX[1] = dcY[0] = dcY[1] = 0.0f; }
+    void reset() noexcept
+    {
+        for (auto& c : ch) c = {};
+        primed = false;
+        fadeIn = false;
+    }
+    /** Switched on: starts as the dry signal (mix 0, output 0 dB) and glides to the settings over the first block. */
+    void startFromDry() noexcept { reset(); fadeIn = true; }
 
     /** Padé approximation of tanh, exact at 0, saturates to +-1 (cheap, smooth). */
-    static float softClip (float x) noexcept
+    static double softClip (double x) noexcept
     {
-        if (x > 3.0f) return 1.0f;
-        if (x < -3.0f) return -1.0f;
-        const float x2 = x * x;
-        return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+        if (x > 3.0) return 1.0;
+        if (x < -3.0) return -1.0;
+        const double x2 = x * x;
+        return x * (27.0 + x2) / (27.0 + 9.0 * x2);
+    }
+    /** Its slope: 9 (9 - x^2)^2 / (27 + 9 x^2)^2 (0 beyond +-3). */
+    static double slope (double x) noexcept
+    {
+        if (std::abs (x) >= 3.0) return 0.0;
+        const double a = 9.0 - x * x, b = 27.0 + 9.0 * x * x;
+        return 9.0 * a * a / (b * b);
+    }
+    /** Its antiderivative (continuous at +-3). */
+    static double antiderivative (double x) noexcept
+    {
+        const double ax = std::abs (x);
+        if (ax >= 3.0) return ax + kTail;
+        const double x2 = x * x;
+        return x2 * (1.0 / 18.0) + (4.0 / 3.0) * std::log (x2 + 3.0);
     }
 
     void process (float* l, float* r, int n, const SaturatorSettings& s) noexcept
     {
-        const float drive = dbToGain (s.driveDb, -200.0f);
-        const float bias = juce::jlimit (0.0f, 1.0f, s.warmth) * 0.35f;
-        const float b0 = softClip (bias);
-        // Small-signal gain of the curve at the bias: normalised away, so quiet parts keep their level.
-        const float eps = 1.0e-3f;
-        const float g0 = (softClip (bias + eps) - softClip (bias - eps)) / (2.0f * eps);
-        const float norm = 1.0f / (drive * juce::jmax (0.05f, g0));
-        const float mix = juce::jlimit (0.0f, 1.0f, s.mix);
-        const float out = dbToGain (s.outputDb, -200.0f);
-        float* ch[2] = { l, r };
-        for (int c = 0; c < 2; ++c)
+        if (n <= 0) return;
+        const Target to = targetOf (s);
+        if (! primed)   // as if silence had been running: no step on the first sample
         {
-            float* x = ch[c];
-            float px = dcX[c], py = dcY[c];
-            for (int i = 0; i < n; ++i)
+            cur = to;
+            if (fadeIn) { cur.mix = 0.0; cur.out = 1.0; }
+            primed = true;
+            fadeIn = false;
+            for (auto& c : ch) { c = {}; c.u = to.bias; c.F = antiderivative (to.bias); }
+        }
+        const Target from = cur;
+        cur = to;
+        const bool ramp = from.drive != to.drive || from.bias != to.bias || from.mix != to.mix || from.out != to.out;
+        const bool rampBias = from.bias != to.bias;
+        const double inv = 1.0 / (double) n;
+        const double shelf = 1.0 - kHighDrive;   // how much of the highs is taken out in front of the curve
+        float* io[2] = { l, r };
+        // In pieces of kChunk: the recursive parts (shelf, DC blocker) run sample by sample, the curve (log, division)
+        // in plain loops the compiler vectorises.
+        alignas (32) double u[kChunk], F[kChunk], y[kChunk], drive[kChunk], bias[kChunk], fb[kChunk], g0[kChunk],
+                            invDg[kChunk], mix[kChunk], out[kChunk];
+        for (int start = 0; start < n; start += kChunk)
+        {
+            const int m = juce::jmin (kChunk, n - start);
+            for (int i = 0; i < m; ++i)   // settings of each sample (glide over the block)
             {
-                const float dry = x[i];
-                float w = (softClip (drive * dry + bias) - b0) * norm;
-                if (bias > 0.0f)
-                {
-                    const float y = w - px + dcCoef * py;   // DC blocker (asymmetry shifts the average)
-                    px = w; py = y; w = y;
-                }
-                x[i] = (dry + mix * (w - dry)) * out;
+                const double t = ramp ? (double) (start + i + 1) * inv : 1.0;
+                drive[i] = from.drive + (to.drive - from.drive) * t;
+                bias[i] = from.bias + (to.bias - from.bias) * t;
+                fb[i] = rampBias ? softClip (bias[i]) : to.fb;
+                g0[i] = rampBias ? slope (bias[i]) : to.g0;
+                invDg[i] = 1.0 / (drive[i] * g0[i]);
+                mix[i] = from.mix + (to.mix - from.mix) * t;
+                out[i] = from.out + (to.out - from.out) * t;
             }
-            dcX[c] = px; dcY[c] = py;
+            for (int c = 0; c < 2; ++c)
+            {
+                float* x = io[c] + start;
+                auto& st = ch[c];
+                double hp = st.hp, hpX = st.hpX;
+                for (int i = 0; i < m; ++i)
+                {
+                    const double dry = x[i];
+                    hp = hpCoef * (hp + dry - hpX);   // one-pole high pass: the part of the input above ~5 kHz
+                    hpX = dry;
+                    u[i] = drive[i] * (dry - shelf * hp) + bias[i];
+                }
+                st.hp = hp; st.hpX = hpX;
+                for (int i = 0; i < m; ++i)   // antiderivative, branch-free (beyond +-3 the curve is flat: |u| + kTail)
+                {
+                    const double au = std::abs (u[i]);
+                    const double x2 = juce::jmin (u[i] * u[i], 9.0);
+                    const double inner = x2 * (1.0 / 18.0) + (4.0 / 3.0) * std::log (x2 + 3.0);
+                    F[i] = au >= 3.0 ? au + kTail : inner;
+                }
+                const double u0 = st.u, F0 = st.F;
+                for (int i = 0; i < m; ++i)
+                {
+                    const double up = i > 0 ? u[i - 1] : u0;
+                    const double fp = i > 0 ? F[i - 1] : F0;
+                    const double du = u[i] - up;
+                    const double mid = 0.5 * (u[i] + up);
+                    const double mc = juce::jlimit (-3.0, 3.0, mid), m2 = mc * mc;
+                    const double atMid = mc * (27.0 + m2) / (27.0 + 9.0 * m2);   // two samples (nearly) equal: the curve itself
+                    const bool steep = std::abs (du) > 1.0e-6;
+                    const double fu = steep ? (F[i] - fp) / (steep ? du : 1.0) : atMid;
+                    // Residual of the curve (what it adds to the straight line through the bias point), at the same
+                    // half-sample position as the ADAA output, scaled back to the input level.
+                    y[i] = (fu - fb[i] - g0[i] * (mid - bias[i])) * invDg[i];
+                }
+                st.u = u[m - 1]; st.F = F[m - 1];
+                double dcX = st.dcX, dcY = st.dcY;
+                for (int i = 0; i < m; ++i)
+                {
+                    const double d = y[i] - dcX + dcCoef * dcY;   // DC blocker (WARMTH shifts the average)
+                    dcX = y[i]; dcY = d;
+                    x[i] = (float) ((x[i] + mix[i] * d) * out[i]);
+                }
+                st.dcX = dcX; st.dcY = dcY;
+            }
         }
     }
+
+    /** For the window: what comes out for a steady input value x (-1..1) at these settings (filters left out). */
+    static double transfer (const SaturatorSettings& s, double x) noexcept
+    {
+        const Target t = targetOf (s);
+        const double u = t.drive * x + t.bias;
+        const double res = (softClip (u) - t.fb - t.g0 * (u - t.bias)) / (t.drive * t.g0);
+        return (x + t.mix * res) * t.out;
+    }
+    /** For the window: how hard frequency f reaches the curve (dB; the shelf in front of it). */
+    static double driveAtDb (double f, double sr) noexcept
+    {
+        const double c = std::exp (-juce::MathConstants<double>::twoPi * juce::jmin (5000.0, 0.2 * sr) / sr);
+        const auto zi = std::polar (1.0, -juce::MathConstants<double>::twoPi * f / sr);
+        const auto hp = c * (1.0 - zi) / (1.0 - c * zi);
+        return 20.0 * std::log10 (std::abs (1.0 - (1.0 - kHighDrive) * hp) + 1e-12);
+    }
+
+private:
+    static constexpr double kTail = 0.5 + (4.0 / 3.0) * 2.4849066497880004 - 3.0;   // F(3) - 3; ln 12 = 2.48490...
+    static constexpr double kHighDrive = 0.63;   // highs reach the curve at -4 dB
+    static constexpr int kChunk = 64;
+
+    struct Target { double drive = 1, bias = 0, fb = 0, g0 = 1, mix = 0, out = 1; };
+    static Target targetOf (const SaturatorSettings& s) noexcept
+    {
+        Target t;
+        t.drive = juce::jmax (1.0e-3, (double) dbToGain (s.driveDb, -200.0f));
+        t.bias = juce::jlimit (0.0, 1.0, (double) s.warmth) * 0.35;
+        t.fb = softClip (t.bias);
+        t.g0 = slope (t.bias);   // small-signal gain at the bias: normalised away, quiet parts keep their level
+        t.mix = juce::jlimit (0.0, 1.0, (double) s.mix);
+        t.out = dbToGain (s.outputDb, -200.0f);
+        return t;
+    }
+
+    struct Channel { double hp = 0, hpX = 0, u = 0, F = 0, dcX = 0, dcY = 0; };
+    Channel ch[2];
+    Target cur;
+    bool primed = false, fadeIn = false;
+    double dcCoef = 0.9989, hpCoef = 0.52;
+};
+
+//==============================================================================
+namespace satcore
+{
+/** Biquad (transposed direct form II, double). Coefficients can change without touching the state. */
+struct Bq
+{
+    double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+    double p[5] { 1, 0, 0, 0, 0 };   // coefficients before the last change (tick with t glides from them)
+    double tick (double x) noexcept
+    {
+        const double y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return y;
+    }
+    /** t = 0..1 over a block after a change: the coefficients move linearly from the old set (no zipper / click). */
+    double tick (double x, double t) noexcept
+    {
+        const double c0 = p[0] + (b0 - p[0]) * t, c1 = p[1] + (b1 - p[1]) * t, c2 = p[2] + (b2 - p[2]) * t;
+        const double d1 = p[3] + (a1 - p[3]) * t, d2 = p[4] + (a2 - p[4]) * t;
+        const double y = c0 * x + z1;
+        z1 = c1 * x - d1 * y + z2;
+        z2 = c2 * x - d2 * y;
+        return y;
+    }
+    void keep() noexcept { p[0] = b0; p[1] = b1; p[2] = b2; p[3] = a1; p[4] = a2; }
+    /** |H| at f (for the window). */
+    double mag (double f, double sr) const noexcept
+    {
+        const auto zi = std::polar (1.0, -juce::MathConstants<double>::twoPi * f / sr);
+        return std::abs ((b0 + zi * (b1 + zi * b2)) / (1.0 + zi * (a1 + zi * a2)));
+    }
+    void identity() noexcept { b0 = 1; b1 = b2 = a1 = a2 = 0; }
+    void set (double nb0, double nb1, double nb2, double a0, double na1, double na2) noexcept
+    {
+        b0 = nb0 / a0; b1 = nb1 / a0; b2 = nb2 / a0; a1 = na1 / a0; a2 = na2 / a0;
+    }
+    // RBJ cookbook
+    void peak (double f, double q, double db, double sr) noexcept
+    {
+        const double A = std::pow (10.0, db / 40.0), w = juce::MathConstants<double>::twoPi * f / sr;
+        const double al = std::sin (w) / (2.0 * q), c = std::cos (w);
+        set (1 + al * A, -2 * c, 1 - al * A, 1 + al / A, -2 * c, 1 - al / A);
+    }
+    void lowPass (double f, double q, double sr) noexcept
+    {
+        const double w = juce::MathConstants<double>::twoPi * f / sr, al = std::sin (w) / (2.0 * q), c = std::cos (w);
+        set ((1 - c) * 0.5, 1 - c, (1 - c) * 0.5, 1 + al, -2 * c, 1 - al);
+    }
+    void highPass (double f, double q, double sr) noexcept
+    {
+        const double w = juce::MathConstants<double>::twoPi * f / sr, al = std::sin (w) / (2.0 * q), c = std::cos (w);
+        set ((1 + c) * 0.5, -(1 + c), (1 + c) * 0.5, 1 + al, -2 * c, 1 - al);
+    }
+};
+
+/** First-order section y = b0 x + b1 x[n-1] - a1 y[n-1]. */
+struct Fo
+{
+    double b0 = 1, b1 = 0, a1 = 0, x1 = 0, y1 = 0;
+    double tick (double x) noexcept
+    {
+        const double y = b0 * x + b1 * x1 - a1 * y1;
+        x1 = x; y1 = y;
+        return y;
+    }
+    /** Analog (1 + s t1) / (1 + s t2), bilinear. t1 > t2: high-frequency boost by t1 / t2 above 1 / (2 pi t1). */
+    void shelf (double t1, double t2, double sr) noexcept
+    {
+        const double K = 2.0 * sr, a0 = 1.0 + t2 * K;
+        b0 = (1.0 + t1 * K) / a0; b1 = (1.0 - t1 * K) / a0; a1 = (1.0 - t2 * K) / a0;
+    }
+    double mag (double f, double sr) const noexcept
+    {
+        const auto zi = std::polar (1.0, -juce::MathConstants<double>::twoPi * f / sr);
+        return std::abs ((b0 + b1 * zi) / (1.0 + a1 * zi));
+    }
+    void lowPass (double f, double sr) noexcept   // one pole, matched at DC (impulse invariant)
+    {
+        const double p = std::exp (-juce::MathConstants<double>::twoPi * f / sr);
+        b0 = 1.0 - p; b1 = 0.0; a1 = -p;
+    }
+    void highPass (double f, double sr) noexcept
+    {
+        const double p = std::exp (-juce::MathConstants<double>::twoPi * f / sr);
+        b0 = 0.5 * (1.0 + p); b1 = -b0; a1 = -p;
+    }
+};
+
+/** Glide state shared by the modes: drive / mix / output move linearly over the block. */
+struct Glide
+{
+    double drive = 1, mix = 0, out = 1;
+};
+} // namespace satcore
+
+//==============================================================================
+/** TAPE mode (27.11.): a biased tape recorder, record -> tape -> playback, zero latency.
+    What tape does to the sound, and how it is modelled here (sources: Chowdhury DAFx 2019 "Real-time physical
+    modelling for analog tape machines"; BASF / EMTEC SM 468 datasheet; iZotope Vintage Tape and SPL Machine Head
+    manuals; SOS / Mix "Analog tape 101"; Endino's measured machine responses):
+    - The magnetic curve. With AC bias (every studio machine) the hysteresis loop is "shaken" away and the recorded
+      flux follows the anhysteretic magnetisation, the Langevin function L(z) = coth z - 1/z of Jiles-Atherton. It is
+      symmetric and very soft: mostly the 3rd harmonic, rising slowly with level (MOL = 3 % h3 at 1 kHz). Calibrated:
+      at DRIVE 0 dB a 1 kHz tone at -6 dBFS reaches about MOL (hot tape at 15 ips); 7.5 ips distorts more, 30 ips
+      less (468: h3 0.34 / 0.12 / 0.06 % at 320 nWb/m -> curve gain x1.6 / 1 / 0.75).
+    - Highs saturate first. The record EQ boosts the highs before the tape (time constant 70 us IEC 7.5 ips, 50 us
+      NAB 15 ips, 17.5 us AES 30 ips), the playback EQ takes them back: the level stays flat, but cymbals, "s" and
+      transients hit the curve up to 6 dB harder (SOL 10 kHz is about that far under MOL) and get softened and
+      compressed - the typical "tape glue". Modelled as exactly that: emphasis -> curve -> de-emphasis.
+    - Playback head: head bump (a bass resonance from the head's contact length, moves up with speed), the dip
+      above it, the low cut below it, and gap / spacing loss at the top (7.5 ips dull, 30 ips open). WARMTH scales the
+      bump and darkens the top (like an older machine / thicker tape), plus a touch of asymmetry (DC magnetised heads:
+      a little 2nd harmonic).
+    - Not modelled on purpose: wow & flutter (needs a delay line = latency) and hiss (nobody wants it on a live
+      mixer). The real hysteresis loop with an ODE solver (CHOW Tape) needs oversampling = latency or aliasing.
+    The curve uses first-order ADAA like CLEAN; only the residual of the curve is computed, so quiet signals pass
+    the curve bit-exactly (the playback EQ still colours them, as on a real machine). */
+struct TapeSaturator
+{
+    struct SpeedModel { double tau, bumpHz, bumpDb, bumpQ, dipHz, dipDb, hpHz, lpHz, gain; };
+    static const SpeedModel& speedModel (int i) noexcept
+    {
+        static const SpeedModel m[SaturatorSettings::numSpeeds] = {
+            { 70.0e-6, 32.0, 2.0, 1.2,  72.0, -0.8, 12.0, 15000.0, 1.6 },   // 7.5 ips: low bump, dull top, most distortion
+            { 50.0e-6, 50.0, 2.0, 1.0, 110.0, -1.0, 15.0, 19000.0, 1.0 },   // 15 ips: the classic
+            { 17.5e-6, 90.0, 1.5, 0.9, 200.0, -1.0, 28.0,     0.0, 0.75 },  // 30 ips: tight, bump higher, open top
+        };
+        return m[juce::jlimit (0, SaturatorSettings::numSpeeds - 1, i)];
+    }
+
+    void prepare (double rate) { sr = rate; dcCoef = std::exp (-juce::MathConstants<double>::twoPi * 8.0 / sr); reset(); }
+    void reset() noexcept { for (auto& c : ch) c = {}; primed = false; fadeIn = false; designedSpeed = -1; }
+    void startFromDry() noexcept { reset(); fadeIn = true; }
+
+    /** L(3u): slope 1 at 0, saturates to +-1. */
+    static double curve (double u) noexcept
+    {
+        const double z = 3.0 * u, az = std::abs (z);
+        if (az < 0.3) { const double z2 = z * z; return z * (1.0 / 3.0 - z2 * (1.0 / 45.0 - z2 * (2.0 / 945.0 - z2 / 4725.0))); }
+        return 1.0 / std::tanh (z) - 1.0 / z;
+    }
+    static double slope (double u) noexcept
+    {
+        const double z = 3.0 * u, az = std::abs (z);
+        if (az < 0.3) { const double z2 = z * z; return 3.0 * (1.0 / 3.0 - z2 / 15.0 + z2 * z2 * (2.0 / 189.0)); }
+        const double s = std::sinh (z);
+        return 3.0 * (1.0 / (z * z) - 1.0 / (s * s));
+    }
+    /** Antiderivative of curve: ln (sinh z / z) / 3 with z = 3u (series near 0, exact and stable elsewhere). */
+    static double antiderivative (double u) noexcept
+    {
+        const double az = std::abs (3.0 * u);
+        if (az < 0.5)
+        {
+            const double z2 = az * az;
+            return z2 * (1.0 / 6.0 - z2 * (1.0 / 180.0 - z2 * (1.0 / 2835.0 - z2 * (1.0 / 37800.0 - z2 / 467775.0)))) * (1.0 / 3.0);
+        }
+        // ln (sinh z / z) = z - ln 2 + ln ((1 - e^-2z) / z); one log and one exp (z >= 0.5: no cancellation)
+        return (az - 0.69314718055994531 + std::log ((1.0 - std::exp (-2.0 * az)) / az)) * (1.0 / 3.0);
+    }
+
+    void process (float* l, float* r, int n, const SaturatorSettings& s) noexcept
+    {
+        if (n <= 0) return;
+        const auto& m = speedModel (s.speed);
+        const double w = juce::jlimit (0.0, 1.0, (double) s.warmth);
+        design (s.speed, w);
+        satcore::Glide to;
+        to.drive = juce::jmax (1.0e-3, (double) dbToGain (s.driveDb, -200.0f) * kIn * m.gain);
+        to.mix = juce::jlimit (0.0, 1.0, (double) s.mix);
+        to.out = dbToGain (s.outputDb, -200.0f);
+        const double bias = 0.06 * w;   // DC magnetisation: a little even
+        if (! primed)
+        {
+            cur = to;
+            if (fadeIn) { cur.mix = 0.0; cur.out = 1.0; }
+            primed = true; fadeIn = false;
+            for (auto& c : ch) { c.u = bias; c.F = antiderivative (bias); }
+            lastBias = bias;
+        }
+        const satcore::Glide from = cur;
+        cur = to;
+        const double b0 = lastBias, db = bias - lastBias;
+        lastBias = bias;
+        const double fb0 = curve (b0), g00 = slope (b0), fb1 = curve (bias), g01 = slope (bias);
+        const double inv = 1.0 / (double) n;
+        float* io[2] = { l, r };
+        for (int c = 0; c < 2; ++c)
+        {
+            auto& st = ch[c];
+            float* x = io[c];
+            for (int i = 0; i < n; ++i)
+            {
+                const double t = (double) (i + 1) * inv;
+                const double drive = from.drive + (to.drive - from.drive) * t;
+                const double b = b0 + db * t;
+                const double fb = fb0 + (fb1 - fb0) * t, g0 = g00 + (g01 - g00) * t;
+                const double dry = x[i];
+                const double u = drive * st.pre.tick (dry) + b;   // record EQ in front of the tape
+                const double F = antiderivative (u);
+                const double du = u - st.u, mid = 0.5 * (u + st.u);
+                const double fu = std::abs (du) > 1.0e-5 ? (F - st.F) / du : curve (mid);
+                st.u = u; st.F = F;
+                double res = (fu - fb - g0 * (mid - b)) / (drive * g0);
+                res = st.post.tick (res);                         // playback EQ: the highs come back down
+                const double d = res - st.dcX + dcCoef * st.dcY;
+                st.dcX = res; st.dcY = d;
+                // Playback head: low cut, bump, dip, gap loss - on everything that comes off the tape.
+                double wet;
+                if (glideEq)
+                {
+                    wet = st.hp.tick (dry + d, t);
+                    wet = st.dip.tick (st.bump.tick (wet, t), t);
+                    wet = st.lp.tick (wet, t);
+                }
+                else
+                {
+                    wet = st.hp.tick (dry + d);
+                    wet = st.dip.tick (st.bump.tick (wet));
+                    wet = st.lp.tick (wet);
+                }
+                const double mix = from.mix + (to.mix - from.mix) * t, out = from.out + (to.out - from.out) * t;
+                x[i] = (float) ((dry + mix * (wet - dry)) * out);
+            }
+        }
+        glideEq = false;
+    }
+
+    /** The playback head of this speed / warmth: low cut, bump, dip, gap loss (identity when the top stays open). */
+    struct HeadEq { satcore::Bq hp, bump, dip, lp; double bumpHz = 0, bumpDb = 0, lpHz = 0; };
+    static HeadEq headEq (int speed, double w, double sr) noexcept
+    {
+        const auto& m = speedModel (speed);
+        HeadEq h;
+        h.bumpHz = m.bumpHz;
+        h.bumpDb = m.bumpDb * (0.4 + 2.0 * w);                    // 30 % = the machine as specified
+        const double lpHz = m.lpHz > 0.0 ? m.lpHz * std::exp2 (-1.3 * (w - 0.3)) : (w > 0.3 ? 30000.0 * std::exp2 (-2.0 * (w - 0.3)) : 0.0);
+        const bool hasLp = lpHz > 0.0 && lpHz < 0.45 * sr;
+        h.lpHz = hasLp ? lpHz : 0.0;
+        h.hp.highPass (m.hpHz, 0.6, sr);
+        h.bump.peak (m.bumpHz, m.bumpQ, h.bumpDb, sr);
+        h.dip.peak (m.dipHz, 1.2, m.dipDb * (0.6 + 1.3 * w), sr);
+        if (hasLp) h.lp.lowPass (lpHz, 0.6, sr); else h.lp.identity();
+        return h;
+    }
+    /** For the window: steady input x -> output (record EQ, head and filters left out: a mid frequency). */
+    static double transfer (const SaturatorSettings& s, double x) noexcept
+    {
+        const double w = juce::jlimit (0.0, 1.0, (double) s.warmth);
+        const double drive = juce::jmax (1.0e-3, (double) dbToGain (s.driveDb, -200.0f) * kIn * speedModel (s.speed).gain);
+        const double b = 0.06 * w, u = drive * x + b, g0 = slope (b);
+        const double res = (curve (u) - curve (b) - g0 * (u - b)) / (drive * g0);
+        return (x + juce::jlimit (0.0, 1.0, (double) s.mix) * res) * dbToGain (s.outputDb, -200.0f);
+    }
+    /** For the window: how hard f hits the tape (record EQ, dB) and what the machine does to the tone (dB, with MIX). */
+    static double driveAtDb (const SaturatorSettings& s, double f, double sr) noexcept
+    {
+        const auto& m = speedModel (s.speed);
+        satcore::Fo pre;
+        pre.shelf (m.tau, m.tau * 0.5, sr);
+        return 20.0 * std::log10 (pre.mag (f, sr));
+    }
+    static double toneDb (const SaturatorSettings& s, double f, double sr) noexcept
+    {
+        const auto h = headEq (s.speed, juce::jlimit (0.0, 1.0, (double) s.warmth), sr);
+        const auto zi = std::polar (1.0, -juce::MathConstants<double>::twoPi * f / sr);
+        auto H = [&zi] (const satcore::Bq& q) { return (q.b0 + zi * (q.b1 + zi * q.b2)) / (1.0 + zi * (q.a1 + zi * q.a2)); };
+        const auto head = H (h.hp) * H (h.bump) * H (h.dip) * H (h.lp);
+        const double mix = juce::jlimit (0.0, 1.0, (double) s.mix);
+        return 20.0 * std::log10 (std::abs ((1.0 - mix) + mix * head) * dbToGain (s.outputDb, -200.0f) + 1e-12);
+    }
+
+private:
+    static constexpr double kIn = 0.95;   // curve units per full scale at DRIVE 0 dB (h3 about 3 % at -6 dBFS, 15 ips)
+
+    void design (int speed, double w) noexcept
+    {
+        if (speed == designedSpeed && w == designedWarmth) return;
+        // A change while running glides over the block (the bump alone moves the bass by several dB). The record /
+        // playback shelves are exact inverses, so they may switch at once (only the residual runs through them).
+        glideEq = designedSpeed >= 0;
+        designedSpeed = speed; designedWarmth = w;
+        const auto& m = speedModel (speed);
+        const auto h = headEq (speed, w, sr);
+        for (auto& c : ch)
+        {
+            for (auto* f : { &c.hp, &c.bump, &c.dip, &c.lp }) f->keep();
+            c.pre.shelf (m.tau, m.tau * 0.5, sr);    // up to +6 dB into the tape
+            c.post.shelf (m.tau * 0.5, m.tau, sr);   // and back
+            auto set = [] (satcore::Bq& to, const satcore::Bq& from) { to.b0 = from.b0; to.b1 = from.b1; to.b2 = from.b2; to.a1 = from.a1; to.a2 = from.a2; };
+            set (c.hp, h.hp); set (c.bump, h.bump); set (c.dip, h.dip); set (c.lp, h.lp);
+        }
+    }
+
+    struct Channel { satcore::Fo pre, post; satcore::Bq hp, bump, dip, lp; double u = 0, F = 0, dcX = 0, dcY = 0; };
+    Channel ch[2];
+    satcore::Glide cur;
+    double sr = 48000.0, dcCoef = 0.999, lastBias = 0, designedWarmth = -1;
+    int designedSpeed = -1;
+    bool primed = false, fadeIn = false, glideEq = false;
+};
+
+//==============================================================================
+/** TUBE mode (27.11.): a 12AX7-style common-cathode triode stage with its output transformer, zero latency.
+    What makes a tube stage sound like one, and how it is modelled (sources: Koren / Cardarilli / Sarti triode models,
+    DAFx 2007 / 2016 / 2023; AES "Emulating triodes at high input levels"; "Tube sound" literature, SPL TwinTube,
+    Wave Arts Tube Saturator reviews):
+    - Asymmetric transfer curve. Towards the grid (positive swing) the grid starts to conduct and the stage clips
+      fairly early and firmly; towards cutoff (negative swing) it runs out much later and softer. Biased in between,
+      the curve is bent from the first millivolt: a strong 2nd harmonic, then a falling series 3, 4, 5 ... - "warm".
+      WARMTH moves the operating point towards the grid (more 2nd, earlier asymmetric clipping).
+    - Blocking / bias shift. Grid current charges the coupling capacitor on loud peaks, the operating point slides
+      towards cutoff (5 ms in, ~60 ms out, at most 0.5 of the grid knee): loud passages get softer and more asymmetric, the "bloom" and sag of a
+      driven tube stage. Modelled as an envelope of the grid conduction that moves the bias.
+    - Miller capacitance and coupling caps: the stage hears less top (and less deep bass) - so highs and sub bass
+      saturate less than the mids (only in front of the curve, the dry signal keeps its range).
+    - Output transformer: the core saturates with flux, and flux grows towards low frequencies (it is the integral of
+      the voltage): loud bass gets a little denser and gains a 3rd harmonic, the "weight" of tube gear.
+    Curve: Padé tanh scaled per side (grid side 0.55, cutoff side 1.5), antiderivative piecewise (first-order ADAA);
+    residual only, normalised to unity gain at the bias, DC blocked. */
+struct TubeSaturator
+{
+    void prepare (double rate)
+    {
+        sr = rate;
+        const double twoPi = juce::MathConstants<double>::twoPi;
+        dcCoef = std::exp (-twoPi * 10.0 / sr);
+        attCoef = 1.0 - std::exp (-1.0 / (0.005 * sr));
+        relCoef = 1.0 - std::exp (-1.0 / (0.060 * sr));
+        for (auto& c : ch) { c.couple.highPass (30.0, sr); c.miller.lowPass (juce::jmin (9000.0, 0.4 * sr), sr); c.flux.lowPass (60.0, sr); }
+        reset();
+    }
+    void reset() noexcept
+    {
+        for (auto& c : ch) { c.couple.x1 = c.couple.y1 = c.miller.x1 = c.miller.y1 = c.flux.x1 = c.flux.y1 = 0; c.u = c.F = c.dcX = c.dcY = c.env = 0; }
+        primed = false; fadeIn = false;
+    }
+    void startFromDry() noexcept { reset(); fadeIn = true; }
+
+    static constexpr double kGrid = 0.55, kCut = 1.5;
+    static double pade (double x) noexcept { return CleanSaturator::softClip (x); }
+    static double curve (double u) noexcept { return u >= 0.0 ? kGrid * pade (u / kGrid) : kCut * pade (u / kCut); }
+    static double slope (double u) noexcept { return u >= 0.0 ? CleanSaturator::slope (u / kGrid) : CleanSaturator::slope (u / kCut); }
+    static double antiderivative (double u) noexcept
+    {
+        constexpr double f0 = 1.4648163848908131;   // CleanSaturator::antiderivative (0) = 4/3 ln 3
+        return u >= 0.0 ? kGrid * kGrid * (CleanSaturator::antiderivative (u / kGrid) - f0)
+                        : kCut * kCut * (CleanSaturator::antiderivative (u / kCut) - f0);
+    }
+
+    void process (float* l, float* r, int n, const SaturatorSettings& s) noexcept
+    {
+        if (n <= 0) return;
+        satcore::Glide to;
+        const double driveLin = juce::jmax (1.0e-3, (double) dbToGain (s.driveDb, -200.0f));
+        to.drive = driveLin * kIn;
+        to.mix = juce::jlimit (0.0, 1.0, (double) s.mix);
+        to.out = dbToGain (s.outputDb, -200.0f);
+        const double bias = biasOf (s);
+        const double flux = 0.2 * std::sqrt (driveLin);   // transformer: driven with the stage
+        if (! primed)
+        {
+            cur = to;
+            if (fadeIn) { cur.mix = 0.0; cur.out = 1.0; }
+            primed = true; fadeIn = false;
+            for (auto& c : ch) { c.u = bias; c.F = antiderivative (bias); }
+            lastBias = bias; lastFlux = flux;
+        }
+        const satcore::Glide from = cur;
+        cur = to;
+        const double b0 = lastBias, db = bias - lastBias, k0 = lastFlux, dk = flux - lastFlux;
+        lastBias = bias; lastFlux = flux;
+        const double fb0 = curve (b0), g00 = slope (b0), fb1 = curve (bias), g01 = slope (bias);
+        const double inv = 1.0 / (double) n;
+        float* io[2] = { l, r };
+        for (int c = 0; c < 2; ++c)
+        {
+            auto& st = ch[c];
+            float* x = io[c];
+            for (int i = 0; i < n; ++i)
+            {
+                const double t = (double) (i + 1) * inv;
+                const double drive = from.drive + (to.drive - from.drive) * t;
+                const double bs = b0 + db * t;                         // static operating point
+                const double fb = fb0 + (fb1 - fb0) * t, g0 = g00 + (g01 - g00) * t;
+                const double dry = x[i];
+                const double heard = st.miller.tick (st.couple.tick (dry));
+                // Bias shifted by grid current; the coupling cap charges only so far (soft limit at kShift).
+                const double b = bs - kShift * st.env / (1.0 + st.env);
+                const double u = drive * heard + b;
+                const double grid = juce::jmax (0.0, u - kGrid);              // grid conducts above ~ its knee
+                st.env += (grid > st.env ? attCoef : relCoef) * (grid - st.env);
+                const double F = antiderivative (u);
+                const double du = u - st.u, mid = 0.5 * (u + st.u);
+                const double fu = std::abs (du) > 1.0e-6 ? (F - st.F) / du : curve (mid);
+                st.u = u; st.F = F;
+                const double res = (fu - fb - g0 * (mid - bs)) / (drive * g0);
+                const double d = res - st.dcX + dcCoef * st.dcY;
+                st.dcX = res; st.dcY = d;
+                double wet = dry + d;
+                // Output transformer: the flux (low passed = integrated) runs into a soft cubic, only bass is affected.
+                const double k = k0 + dk * t;
+                const double v = st.flux.tick (wet) * k;
+                const double vc = juce::jlimit (-1.0, 1.0, v);
+                wet += (vc - vc * vc * vc * (1.0 / 3.0) - v) / k;
+                const double mix = from.mix + (to.mix - from.mix) * t, out = from.out + (to.out - from.out) * t;
+                x[i] = (float) ((dry + mix * (wet - dry)) * out);
+            }
+        }
+    }
+
+    static double biasOf (const SaturatorSettings& s) noexcept { return 0.08 + 0.32 * juce::jlimit (0.0, 1.0, (double) s.warmth); }
+    /** For the window: how far grid current has pushed the operating point right now (left channel, 0..kShift). */
+    double shiftNow() const noexcept { return kShift * ch[0].env / (1.0 + ch[0].env); }
+    static double maxShift() noexcept { return kShift; }
+    /** For the window: steady input x -> output with the bias pushed by 'shift' (filters, transformer left out). */
+    static double transfer (const SaturatorSettings& s, double x, double shift = 0.0) noexcept
+    {
+        const double drive = juce::jmax (1.0e-3, (double) dbToGain (s.driveDb, -200.0f)) * kIn;
+        const double bs = biasOf (s), b = bs - shift, g0 = slope (bs);
+        const double u = drive * x + b;
+        const double res = (curve (u) - curve (bs) - g0 * (u - bs)) / (drive * g0);
+        return (x + juce::jlimit (0.0, 1.0, (double) s.mix) * res) * dbToGain (s.outputDb, -200.0f);
+    }
+    /** For the window: how hard f reaches the tube (coupling cap, Miller), dB. */
+    static double driveAtDb (double f, double sr) noexcept
+    {
+        satcore::Fo c, m;
+        c.highPass (30.0, sr);
+        m.lowPass (juce::jmin (9000.0, 0.4 * sr), sr);
+        return 20.0 * std::log10 (c.mag (f, sr) * m.mag (f, sr) + 1e-12);
+    }
+
+private:
+    static constexpr double kIn = 0.6;     // curve units per full scale at DRIVE 0 dB (-6 dBFS: h2 about 6 %)
+    static constexpr double kShift = 0.5;  // how far grid current can push the bias (towards cutoff)
+
+    struct Channel { satcore::Fo couple, miller, flux; double u = 0, F = 0, dcX = 0, dcY = 0, env = 0; };
+    Channel ch[2];
+    satcore::Glide cur;
+    double sr = 48000.0, dcCoef = 0.999, attCoef = 0.01, relCoef = 0.001, lastBias = 0, lastFlux = 0;
+    bool primed = false, fadeIn = false;
+};
+
+//==============================================================================
+/** What the Saturation window shows live: the last kLen samples (mono) before and after the effect, and the tube's
+    bias shift. Written by the audio thread only while a window is open (views > 0); allocated when the first window
+    opens and kept until the engine goes (so the audio thread never sees it freed). */
+struct SaturatorScope
+{
+    static constexpr int kLen = 4096;
+    std::array<std::atomic<float>, kLen> in {}, out {};
+    std::atomic<uint32_t> written { 0 };   // samples written so far (wraps)
+    std::atomic<int> views { 0 };
+    std::atomic<float> biasShift { 0.0f };
+    std::atomic<int> mode { 0 };           // the mode that is running
+
+    void pushIn (const float* l, const float* r, int n) noexcept
+    {
+        const uint32_t w = written.load (std::memory_order_relaxed);
+        for (int i = 0; i < n; ++i) in[(w + (uint32_t) i) % kLen].store (0.5f * (l[i] + r[i]), std::memory_order_relaxed);
+    }
+    void pushOut (const float* l, const float* r, int n) noexcept
+    {
+        const uint32_t w = written.load (std::memory_order_relaxed);
+        for (int i = 0; i < n; ++i) out[(w + (uint32_t) i) % kLen].store (0.5f * (l[i] + r[i]), std::memory_order_relaxed);
+        written.store (w + (uint32_t) n, std::memory_order_release);
+    }
+};
+
+//==============================================================================
+/** The Saturation effect: CLEAN / TAPE / TUBE (SaturatorSettings::mode). Switching the mode glides the old one to
+    the dry signal over one block, then the new one in from dry over the next (no click, no buffers). */
+struct Saturator
+{
+    void prepare (double sr) { clean.prepare (sr); tape.prepare (sr); tube.prepare (sr); active = -1; fromDry = false; }
+    void reset() noexcept { clean.reset(); tape.reset(); tube.reset(); active = -1; fromDry = false; }
+    void startFromDry() noexcept { reset(); fromDry = true; }
+
+    void process (float* l, float* r, int n, const SaturatorSettings& s) noexcept
+    {
+        const int want = juce::jlimit (0, (int) SaturatorSettings::numModes - 1, s.mode);
+        if (active < 0) active = want;
+        if (want != active)
+        {
+            auto st = s;
+            st.mode = active; st.mix = 0.0f; st.outputDb = 0.0f;
+            run (active, l, r, n, st);
+            active = want;
+            fromDry = true;
+            return;
+        }
+        if (fromDry)
+        {
+            fromDry = false;
+            if (active == SaturatorSettings::tape) tape.startFromDry();
+            else if (active == SaturatorSettings::tube) tube.startFromDry();
+            else clean.startFromDry();
+        }
+        run (active, l, r, n, s);
+    }
+
+    CleanSaturator clean;
+    TapeSaturator tape;
+    TubeSaturator tube;
+
+    int activeMode() const noexcept { return active; }
+
+    // ---- For the window (UI thread, static: computed from the settings, not from the running state) ----
+    /** Steady input x (-1..1) -> output, as you hear it at a mid frequency. shift: TUBE bias shift. */
+    static double transfer (const SaturatorSettings& s, double x, double shift = 0.0) noexcept
+    {
+        if (s.mode == SaturatorSettings::tape) return TapeSaturator::transfer (s, x);
+        if (s.mode == SaturatorSettings::tube) return TubeSaturator::transfer (s, x, shift);
+        return CleanSaturator::transfer (s, x);
+    }
+    /** How hard frequency f reaches the curve, relative (dB). */
+    static double driveAtDb (const SaturatorSettings& s, double f, double sr) noexcept
+    {
+        if (s.mode == SaturatorSettings::tape) return TapeSaturator::driveAtDb (s, f, sr);
+        if (s.mode == SaturatorSettings::tube) return TubeSaturator::driveAtDb (f, sr);
+        return CleanSaturator::driveAtDb (f, sr);
+    }
+    /** What the effect does to the tone of quiet signals (dB, with MIX and OUTPUT): only TAPE colours it. */
+    static double toneDb (const SaturatorSettings& s, double f, double sr) noexcept
+    {
+        if (s.mode == SaturatorSettings::tape) return TapeSaturator::toneDb (s, f, sr);
+        return 20.0 * std::log10 ((double) dbToGain (s.outputDb, -200.0f) + 1e-12);
+    }
+
+private:
+    void run (int m, float* l, float* r, int n, const SaturatorSettings& s) noexcept
+    {
+        if (m == SaturatorSettings::tape) tape.process (l, r, n, s);
+        else if (m == SaturatorSettings::tube) tube.process (l, r, n, s);
+        else clean.process (l, r, n, s);
+    }
+    int active = -1;
+    bool fromDry = false;
 };
 
 //==============================================================================
@@ -205,8 +884,11 @@ public:
         return r[juce::jlimit (0, numProfiles - 1, profile)];
     }
 
-    /** The profile's character as a curve (its bands without the high pass), on the match grid. */
-    static match::Curve character (int profile, double sr = 48000.0)
+    /** The profile's character as a curve (its bands without the high pass), on the match grid. part: all bands, only
+        the low shelf (warmth; with a learned mic it is part of the target, so it is only added where the mic lacks
+        it), or all but the low shelf. */
+    enum class Part { all, warmth, rest };
+    static match::Curve character (int profile, double sr = 48000.0, Part part = Part::all)
     {
         const auto& rc = recipe (profile);
         match::Curve c {};
@@ -214,6 +896,8 @@ public:
             for (int k = 0; k < rc.numBands; ++k)
             {
                 const auto& b = rc.bands[(size_t) k];
+                const bool warmth = b.type == ParamEq::LowShelf;
+                if ((part == Part::warmth && ! warmth) || (part == Part::rest && warmth)) continue;
                 c[(size_t) i] += (float) ParamEq::bandDb (b.type, sr, b.freq, b.q, b.gainDb, match::bandFreq (i));
             }
         return c;

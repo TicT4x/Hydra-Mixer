@@ -19,7 +19,7 @@ namespace
 constexpr int kMaxClients = 8;              // joined WebSocket clients
 constexpr int kMaxConnections = 24;         // incl. plain HTTP requests and clients still entering the code
 constexpr size_t kMaxRequest = 16 * 1024;   // HTTP request head
-constexpr size_t kMaxMessage = 64 * 1024;   // one WebSocket message
+constexpr size_t kMaxMessage = 256 * 1024;  // one WebSocket message (an imported dashboard)
 constexpr size_t kMaxQueued = 4 * 1024 * 1024;   // unsent bytes to one client before it is dropped (stalled phone)
 constexpr double kHttpTimeoutMs = 10000, kHelloTimeoutMs = 30000, kIdleTimeoutMs = 30000, kPingMs = 10000;
 constexpr int kMaxFailures = 5;

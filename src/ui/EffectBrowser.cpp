@@ -23,6 +23,8 @@ juce::Colour fxColour (Fx f)
         case Fx::voice:      return theme::fxVoice;
         case Fx::saturation: return theme::fxSaturation;
         case Fx::sidechain:  return theme::fxSidechain;
+        case Fx::reverb:     return theme::fxReverb;
+        case Fx::deesser:    return theme::fxDeEsser;
         case Fx::denoiser:   return theme::good;
         default:             return theme::fx;
     }
@@ -38,6 +40,8 @@ juce::String placesOf (Fx f)
         case Fx::headphone:  return "for headphone outputs";
         case Fx::voice:      return "one knob for a studio voice";
         case Fx::sidechain:  return "makes room for another channel";
+        case Fx::reverb:     return "room, hall, plate";
+        case Fx::deesser:    return "tames sharp 's' sounds";
         default:             return {};
     }
 }
@@ -61,7 +65,7 @@ std::vector<int> stemsInputs (const Engine& e)
 }
 
 // Order in the browser: the everyday effects first.
-const Fx kBrowserOrder[] = { Fx::voice, Fx::eq, Fx::comp, Fx::gate, Fx::limiter, Fx::saturation, Fx::sidechain, Fx::utility, Fx::denoiser, Fx::transpose, Fx::stems, Fx::headphone, Fx::correction };
+const Fx kBrowserOrder[] = { Fx::voice, Fx::eq, Fx::comp, Fx::deesser, Fx::gate, Fx::limiter, Fx::reverb, Fx::saturation, Fx::sidechain, Fx::utility, Fx::denoiser, Fx::transpose, Fx::stems, Fx::headphone, Fx::correction };
 } // namespace
 
 //==============================================================================
@@ -217,6 +221,12 @@ static void addNow (UiContext& ctx, int ch, const juce::var& d, int index, juce:
     {
         juce::PluginDescription desc;
         if (! loadDescription (d, desc)) return;
+        if (desc.isInstrument && ! juce::isPositiveAndBelow (ch, kMaxInputs))
+        {
+            dialog::message (near, dialog::Kind::info, "Instruments go on inputs",
+                             desc.name + " is an instrument: put it on an input and choose a MIDI device as that input's source.");
+            return;
+        }
         juce::String err;
         auto inst = e.pluginHost.create (desc, e.getSampleRate(), e.getBlockSize(), err);
         if (inst == nullptr)
@@ -588,49 +598,61 @@ std::vector<EffectBrowser::Entry> EffectBrowser::makeEntries() const
         if (e.expanded) presetRows (ps, 1, e.colour, selfMatch);
     }
 
-    header ("VST3 PLUGINS");
-    std::map<juce::String, std::vector<juce::PluginDescription>> byVendor;
+    using Groups = std::map<juce::String, std::vector<juce::PluginDescription>>;
+    Groups byVendor, instruments;
     for (auto& d : ctx.engine.pluginHost.known.getTypes())
-        if (! d.isInstrument) byVendor[d.manufacturerName.isEmpty() ? juce::String ("Unknown") : d.manufacturerName].push_back (d);
-    if (byVendor.empty()) info ("No plugins yet: Settings > Plugins scans for VST3 plugins.");
-    for (auto& [vendor, list] : byVendor)
+        (d.isInstrument ? instruments : byVendor)[d.manufacturerName.isEmpty() ? juce::String ("Unknown") : d.manufacturerName].push_back (d);
+    auto vendorRows = [&] (const Groups& groups, const juce::String& keyPrefix)
     {
-        std::vector<Entry> plugins;
-        const size_t before = out.size();
-        const bool vendorMatch = matches (vendor);
-        Entry v;
-        v.type = T::vendor;
-        v.key = "vendor:" + vendor;
-        v.text = vendor;
-        v.sub = juce::String ((int) list.size());
-        v.expandable = true;
-        out.push_back (v);
-        bool any = false;
-        const bool vendorOpen = open.count (v.key) > 0 || filter.isNotEmpty();
-        for (auto& d : list)
+        for (auto& [vendor, list] : groups)
         {
-            const auto ps = presets::forPlugin (d);
-            const bool selfMatch = vendorMatch || matches (d.name);
-            bool presetMatch = false;
-            for (auto& p : ps) presetMatch |= matches (p.name);
-            if (! selfMatch && ! presetMatch) continue;
-            any = true;
-            if (! vendorOpen) continue;
-            Entry e;
-            e.type = T::plugin;
-            e.key = "plugin:" + d.createIdentifierString();
-            e.text = d.name;
-            e.depth = 1;
-            e.colour = theme::accentIn;
-            e.expandable = ! ps.empty();
-            e.expanded = e.expandable && (open.count (e.key) > 0 || (filter.isNotEmpty() && presetMatch));
-            e.drag = fxdrag::plugin (d);
-            out.push_back (e);
-            if (e.expanded) presetRows (ps, 2, e.colour, selfMatch);
+            std::vector<Entry> plugins;
+            const size_t before = out.size();
+            const bool vendorMatch = matches (vendor);
+            Entry v;
+            v.type = T::vendor;
+            v.key = keyPrefix + vendor;
+            v.text = vendor;
+            v.sub = juce::String ((int) list.size());
+            v.expandable = true;
+            out.push_back (v);
+            bool any = false;
+            const bool vendorOpen = open.count (v.key) > 0 || filter.isNotEmpty();
+            for (auto& d : list)
+            {
+                const auto ps = presets::forPlugin (d);
+                const bool selfMatch = vendorMatch || matches (d.name);
+                bool presetMatch = false;
+                for (auto& p : ps) presetMatch |= matches (p.name);
+                if (! selfMatch && ! presetMatch) continue;
+                any = true;
+                if (! vendorOpen) continue;
+                Entry e;
+                e.type = T::plugin;
+                e.key = "plugin:" + d.createIdentifierString();
+                e.text = d.name;
+                e.depth = 1;
+                e.colour = theme::accentIn;
+                e.expandable = ! ps.empty();
+                e.expanded = e.expandable && (open.count (e.key) > 0 || (filter.isNotEmpty() && presetMatch));
+                e.drag = fxdrag::plugin (d);
+                out.push_back (e);
+                if (e.expanded) presetRows (ps, 2, e.colour, selfMatch);
+            }
+            if (! any) out.resize (before);
+            else out[before].expanded = vendorOpen;
         }
-        if (! any) out.resize (before);
-        else out[before].expanded = vendorOpen;
+
+    };
+    // Instruments (drum samplers, synths): for inputs whose source is a MIDI device; they go first in the chain.
+    if (! instruments.empty())
+    {
+        header ("INSTRUMENTS");
+        vendorRows (instruments, "ivendor:");
     }
+    header ("VST3 PLUGINS");
+    if (byVendor.empty()) info ("No plugins yet: Settings > Plugins scans for VST3 plugins.");
+    vendorRows (byVendor, "vendor:");
 
     header ("EFFECT CHAINS");
     const auto cs = presets::chains();
