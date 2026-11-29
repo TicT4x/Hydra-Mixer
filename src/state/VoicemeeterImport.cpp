@@ -426,11 +426,15 @@ VoicemeeterImport::Result VoicemeeterImport::run (const juce::File& file, Engine
             }
             for (auto* in : existing->getChildWithTagNameIterator ("INPUT"))
                 mapXml.addChildElement (new juce::XmlElement (*in));
+            // The rest of the MIDI settings stays as it was (fromXml would reset "faders stop at 0 dB").
+            if (auto* led = existing->getChildByName ("LED")) mapXml.addChildElement (new juce::XmlElement (*led));
         }
+        mapXml.setAttribute ("faderTop0dB", midi.getFaderTopAt0dB());
         mapXml.setAttribute ("feedback", midi.getFeedbackOutput());
         if (const auto* in = findIndexed (*devCfg, "MIDIDevIn", 1, nullptr); in != nullptr && in->getStringAttribute ("name") != "-")
             mapXml.createNewChildElement ("INPUT")->setAttribute ("name", in->getStringAttribute ("name"));
         midi.fromXml (mapXml);
+        midi.setFaderTopAt0dB (midi.getFaderTopAt0dB());   // the imported faders get the 0 dB top too, if it is on
         rep.add ("MIDI mappings imported: " + juce::String (mapped) + (skipped > 0 ? "  (" + juce::String (skipped) + " controls have no Hydra equivalent)" : juce::String()));
     }
 

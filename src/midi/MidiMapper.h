@@ -11,7 +11,7 @@ struct MidiMapping
 
     juce::String paramId;
     Param* param = nullptr;
-    juce::String device;      // input device identifier ("" = any)
+    juce::String device;      // input device name ("" = any)
     int channel = 0;          // 1..16, 0 = any
     Source source = Source::CC;
     int number = 0;           // CC / note number
@@ -155,6 +155,7 @@ public:
     bool handleStateReply (juce::MidiInput* source, const juce::MidiMessage& m);
 private:
     double stateRequestAt = 0.0;   // ms (Time::getMillisecondCounterHiRes), 0 = nothing pending
+    int hotplugTick = 0;           // timer ticks since the last look at the inputs (every 2 s)
 
     ParamRegistry& params;
     mutable juce::CriticalSection lock;

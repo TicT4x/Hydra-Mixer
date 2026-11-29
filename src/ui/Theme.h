@@ -16,14 +16,11 @@ inline Style style = Style::legacy;
 inline bool deep() noexcept { return style != Style::legacy; }
 /** Bright background: shadows lighter, glow weaker, text dark. */
 inline bool light() noexcept { return style == Style::light; }
-/** Glow of selected strips and effect blocks: always on in the app (no option since 13.11.); HydraShots can switch it
-    off (HYDRA_SHOTS_GLOW=0), then only the thicker line on top. */
-inline bool glow = true;
 void apply (Style);
 Style styleFromName (const juce::String&);   // session value ("dark", "darker", "legacy"; old "default" = dark)
 const char* styleName (Style);
 
-/** Selected strip or effect block: the coloured line on top gets thicker and (with glow) lights the card
+/** Selected strip or effect block: the coloured line on top gets thicker and lights the card
     from there down, plus a soft halo just around the line. r = the card, clipped to its shape by the caller
     when it has rounded corners. vertical = the line runs down the left side (horizontal channel rows). */
 void drawSelectedTop (juce::Graphics&, juce::Rectangle<float> r, juce::Colour, bool vertical = false);

@@ -535,7 +535,6 @@ void MidiMapper::sendFeedback (MidiMapping& m, bool force)
 void MidiMapper::timerCallback()
 {
     // Devices plugged in later are opened by the hub; ask a newly opened controller where its faders are.
-    static int hotplugTick = 0;
     if (++hotplugTick >= 60)
     {
         hotplugTick = 0;
@@ -651,8 +650,14 @@ void MidiMapper::fromXml (const juce::XmlElement& xml)
         ++mapVersion;
     }
 
+    // The inputs of this state, and only those (a session loaded while running: the old ones are let go).
+    juce::StringArray inputs;
     for (auto* e : xml.getChildWithTagNameIterator ("INPUT"))
-        setInputEnabled (e->getStringAttribute ("name"), true);
+        inputs.addIfNotAlreadyThere (e->getStringAttribute ("name"));
+    for (auto& name : juce::StringArray (enabledInputs))
+        if (! inputs.contains (name)) setInputEnabled (name, false);
+    for (auto& name : inputs)
+        setInputEnabled (name, true);
     if (auto* l = xml.getChildByName ("LED"))
     {
         LedProfile p;

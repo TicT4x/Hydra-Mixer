@@ -351,7 +351,6 @@ public:
         };
 
         theme::fontScale = session->prefs.fontScale; // before the UI creates its labels
-        theme::glow = true;   // no longer an option (13.11.)
         theme::apply (theme::styleFromName (session->prefs.theme));
         lnf.refreshColours();
         // The window starts exactly as wide as the channels need, so the dividers go to their default places (no gap).

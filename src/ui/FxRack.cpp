@@ -405,8 +405,7 @@ private:
                 juce::Path p;
                 if (theme::deep())
                 {
-                    // Only the top line glows (outward, above the card); without glow nothing here.
-                    if (! theme::glow) continue;
+                    // Only the top line glows (outward, above the card).
                     p.addRectangle (card.withHeight (theme::kSelectedLine).reduced (4.0f, 0.0f));
                     juce::DropShadow (c.withAlpha (0.42f), 10, {}).drawForPath (g, p);
                     continue;

@@ -78,7 +78,6 @@ void drawSelectedTop (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour 
 {
     const float reach = vertical ? juce::jmin (70.0f, r.getWidth() * 0.5f) : juce::jmin (90.0f, r.getHeight() * 0.45f);
     // The same glow in every theme, only the colours differ (user 13.11.: "etwas weniger Glow", "in allen Themes gleich").
-    if (glow)
     {
         // Light falling from the line into the card: strong right below it, gone after `end`.
         const float end = reach * 0.8f;
@@ -88,21 +87,12 @@ void drawSelectedTop (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour 
         g.setGradientFill (fall);
         g.fillRect (vertical ? r.withWidth (end) : r.withHeight (end));
     }
-    else
-    {
-        // Without glow only a faint wash, so the selection still reads at a glance.
-        g.setColour (c.withAlpha (0.05f));
-        g.fillRect (r);
-    }
     g.setColour (c);
     g.fillRect (vertical ? r.withWidth (kSelectedLine) : r.withHeight (kSelectedLine));
-    if (glow)
-    {
-        // A brighter core in the line, like a lit tube.
-        g.setColour (c.brighter (0.6f).withAlpha (0.45f));
-        g.fillRect (vertical ? r.withWidth (1.5f).translated (1.25f, 0.0f).reduced (0.0f, 2.0f)
-                             : r.withHeight (1.5f).translated (0.0f, 1.25f).reduced (2.0f, 0.0f));
-    }
+    // A brighter core in the line, like a lit tube.
+    g.setColour (c.brighter (0.6f).withAlpha (0.45f));
+    g.fillRect (vertical ? r.withWidth (1.5f).translated (1.25f, 0.0f).reduced (0.0f, 2.0f)
+                         : r.withHeight (1.5f).translated (0.0f, 1.25f).reduced (2.0f, 0.0f));
 }
 
 LookAndFeel::LookAndFeel() { refreshColours(); }
