@@ -171,6 +171,8 @@ void PluginChain::prepare (double sampleRate, int maxBlock)
     }
 
     work.setSize (juce::jmax (8, maxCh), maxBlock, false, true, false);
+    workChannels = work.getNumChannels();
+    workSamples = maxBlock;
     midi.ensureSize ((size_t) kMidiBytes);
     midiIn.ensureSize ((size_t) kMidiBytes);
     prepared = true;
@@ -194,10 +196,13 @@ void PluginChain::processPlugin (PluginSlot& s, float* l, float* r, int n, bool 
     const int ins = p.getTotalNumInputChannels();
     const int outs = p.getTotalNumOutputChannels();
     const int chans = juce::jmax (ins, outs, 1);
-    if (chans > work.getNumChannels() || n > work.getNumSamples())
+    if (chans > workChannels || n > workSamples)
         return; // layout changed behind our back; skip rather than allocate
 
-    juce::AudioBuffer<float> buf (work.getArrayOfWritePointers(), chans, n);
+    // The plugin gets work itself, sized to chans x n inside its capacity (no allocation). A buffer that refers to
+    // work's channels would malloc its pointer list from 32 channels on (29.11.: SSD 5.5 has 48 outputs).
+    work.setSize (chans, n, false, false, true);
+    auto& buf = work;
     if (ins == 0)
         buf.clear();   // an instrument: makes the sound itself (whatever came before it in the chain is replaced)
     else if (ins == 1)
@@ -237,12 +242,16 @@ void PluginChain::add (std::unique_ptr<juce::AudioPluginInstance> p, const juce:
 
     const int chans = juce::jmax (8, slot->instance->getTotalNumInputChannels(), slot->instance->getTotalNumOutputChannels());
     juce::AudioBuffer<float> bigger;
-    if (chans > work.getNumChannels() || work.getNumSamples() < block)
-        bigger.setSize (chans, block, false, true, false);
+    if (chans > workChannels || workSamples < block)   // never smaller than what the chain already needs
+        bigger.setSize (juce::jmax (chans, workChannels), block, false, true, false);
 
     const juce::SpinLock::ScopedLockType sl (lock);
     if (bigger.getNumChannels() > 0)
+    {
         std::swap (work, bigger);
+        workChannels = work.getNumChannels();   // the new one, at full size
+        workSamples = block;
+    }
     slots.insert (juce::isPositiveAndBelow (index, (int) slots.size()) ? slots.begin() + index : slots.end(), std::move (slot));
     changed();
 }
@@ -299,12 +308,16 @@ void PluginChain::putAll (std::vector<std::unique_ptr<PluginSlot>> plugins)
         if (s->isPlugin())
             chans = juce::jmax (chans, s->instance->getTotalNumInputChannels(), s->instance->getTotalNumOutputChannels());
     juce::AudioBuffer<float> bigger;
-    if (chans > work.getNumChannels() || work.getNumSamples() < block)
-        bigger.setSize (chans, block, false, true, false);
+    if (chans > workChannels || workSamples < block)   // never smaller than what the chain already needs
+        bigger.setSize (juce::jmax (chans, workChannels), block, false, true, false);
 
     const juce::SpinLock::ScopedLockType sl (lock);
     if (bigger.getNumChannels() > 0)
+    {
         std::swap (work, bigger);
+        workChannels = work.getNumChannels();   // the new one, at full size
+        workSamples = block;
+    }
     for (auto& s : plugins)
         slots.push_back (std::move (s));
     changed();

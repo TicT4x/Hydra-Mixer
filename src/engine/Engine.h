@@ -420,6 +420,13 @@ struct ChannelFx
     std::atomic<bool> fxIdle { false };
     /** True while fxIdle because the channel's device is not connected (input: its source; bus: its output). */
     std::atomic<bool> fxOffline { false };
+    /** POST chain (audio thread): samples it keeps running after its output went quiet, so a reverb tail rings out
+        after mute / fader down instead of being cut by the pause (which restarts the reverb). */
+    int postTail = 0;
+    void notePostOutput (const float* l, const float* r, int n, double rate) noexcept
+    {
+        postTail = juce::jmax (dsp::peak (l, n), dsp::peak (r, n)) > 1.0e-5f ? (int) (0.25 * rate) : juce::jmax (0, postTail - n);
+    }
 };
 
 //==============================================================================

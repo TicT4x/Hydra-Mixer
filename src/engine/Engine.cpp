@@ -3137,6 +3137,8 @@ bool Engine::fxWatched (const ChannelFx& c) const noexcept
                 || c.scUsers.load (std::memory_order_relaxed) > 0;   // the key of a Sidechain EQ (after these effects)
     for (const auto& comp : c.comps) watched |= comp.views.load (std::memory_order_relaxed) > 0;
     for (const auto& ds : c.deessers) watched |= ds.scope->views.load (std::memory_order_relaxed) > 0;
+    for (const auto& sa : c.saturations)   // the window's curve and spectrum (29.11.: was missing, froze when not heard)
+        if (const auto* sc = sa.scope.load (std::memory_order_relaxed)) watched |= sc->views.load (std::memory_order_relaxed) > 0;
     return watched;
 }
 
@@ -3402,23 +3404,26 @@ void Engine::runFxChain (ChannelFx& s, float* l, float* r, int n, bool timed, bo
         s.scKeyN = m;
         s.scKeyStamp = chunkStamp;
     }
+    // Only when the chain really ran (or is bypassed): in the one block the message thread edits it, nothing ran,
+    // which must not count as "switched off" (29.11.: that restarted denoisers and de-essers on every edit and
+    // showed 0 latency for a block).
     if (s.fxBypass->isOn() || chainRan)
     {
         s.stems.wasOn = stemsRan;
         s.stemsLatency.store (stemsRan ? stemsLatency : 0, std::memory_order_relaxed);
         s.transpose.wasOn = transposeRan;
         s.transposeLatency.store (transposeRan ? transposeLatency : 0, std::memory_order_relaxed);
+        for (int k = 0; k < kFxInstances; ++k)
+        {
+            const auto i = (size_t) k;
+            s.denoisers[i].wasOn = (ran >> k) & 1u;
+            if (! ((ran >> (8 + k)) & 1u)) s.gates[i].dsp.shownGain.store (1.0f, std::memory_order_relaxed);
+            if (! ((ran >> (16 + k)) & 1u)) { s.comps[i].gr.store (0.0f, std::memory_order_relaxed); s.comps[i].inPeak.store (0.0f, std::memory_order_relaxed); }
+            if (! ((ran >> (24 + k)) & 1u)) { s.deessers[i].wasOn = false; s.deessers[i].gr.store (0.0f, std::memory_order_relaxed); }
+        }
+        s.dspLatency.store (latency, std::memory_order_relaxed);
     }
     lap (DspTimes::plugins);
-    for (int k = 0; k < kFxInstances; ++k)
-    {
-        const auto i = (size_t) k;
-        s.denoisers[i].wasOn = (ran >> k) & 1u;
-        if (! ((ran >> (8 + k)) & 1u)) s.gates[i].dsp.shownGain.store (1.0f, std::memory_order_relaxed);
-        if (! ((ran >> (16 + k)) & 1u)) { s.comps[i].gr.store (0.0f, std::memory_order_relaxed); s.comps[i].inPeak.store (0.0f, std::memory_order_relaxed); }
-        if (! ((ran >> (24 + k)) & 1u)) { s.deessers[i].wasOn = false; s.deessers[i].gr.store (0.0f, std::memory_order_relaxed); }
-    }
-    s.dspLatency.store (latency, std::memory_order_relaxed);
     if (! tapped) s.spectrum.push (l, r, n);   // the shown EQ is not in the chain: the analyzer shows the chain's output
 }
 
@@ -3465,7 +3470,9 @@ void Engine::processStrip (InputStrip& s, const float* srcL, const float* srcR, 
     // output (EQ spectrum, Stems levels, compressor window) and Find Key keep it running.
     {
         const bool silentNow = anySolo ? ! s.solo->isOn() : s.mute->isOn();
-        const bool faderOpen = ! silentNow && dbToGain (s.gain->get()) > 0.0f;
+        // POST: a tail still rings after mute / fader down (notePostOutput), the chain keeps running for it.
+        const bool ringing = s.fxPost->isOn() && ! instrument && s.postTail > 0;
+        const bool faderOpen = (! silentNow && dbToGain (s.gain->get()) > 0.0f) || ringing;
         const bool fadingOut = s.lastL != 0.0f || s.lastR != 0.0f;
         bool heard = false;
         for (int b = 0; b < kMaxBuses && ! heard; ++b)
@@ -3558,7 +3565,11 @@ void Engine::processStrip (InputStrip& s, const float* srcL, const float* srcR, 
 
     // POST: the chain gets the faded / panned signal; it keeps running while the fader is closed, so reverb
     // tails and the like still reach the buses.
-    if (post) runChain();
+    if (post)
+    {
+        runChain();
+        s.notePostOutput (l, r, n, sampleRate);
+    }
 
     if (! silent)
         s.meter.push (dsp::peak (l, n), dsp::peak (r, n));
@@ -3600,7 +3611,8 @@ void Engine::processRecTrack (RecTrack& t, int n, bool anySolo, bool timed) noex
     const float panR = pan < 0.0f ? 1.0f + pan : 1.0f;
 
     // Not heard and faded out: the effects pause (like an input that is not heard).
-    if ((silent || fader <= 0.0f) && t.lastL == 0.0f && t.lastR == 0.0f && ! fxWatched (t))
+    const bool ringing = t.fxPost->isOn() && t.postTail > 0;   // POST: a tail rings out (see processStrip)
+    if ((silent || fader <= 0.0f) && t.lastL == 0.0f && t.lastR == 0.0f && ! ringing && ! fxWatched (t))
     {
         t.fxIdle.store (true, std::memory_order_relaxed);
         pausedMeter (t, t.meter, l, r, n, t.mono->isOn(), t.fxPost->isOn(), fader * panL, fader * panR);
@@ -3627,7 +3639,11 @@ void Engine::processRecTrack (RecTrack& t, int n, bool anySolo, bool timed) noex
     dsp::applyRamp (r, n, t.lastR, g * panR);
     t.lastL = g * panL;
     t.lastR = g * panR;
-    if (post) runFxChain (t, l, r, n, timed, true);
+    if (post)
+    {
+        runFxChain (t, l, r, n, timed, true);
+        t.notePostOutput (l, r, n, sampleRate);
+    }
     if (! silent) t.meter.push (dsp::peak (l, n), dsp::peak (r, n));
 }
 

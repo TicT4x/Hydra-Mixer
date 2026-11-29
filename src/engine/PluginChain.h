@@ -32,9 +32,9 @@ private:
 };
 
 /** Built-in effects that sit in a channel's effect chain next to the plugins. A channel can have each of them
-    up to kFxInstances times (correction once); every instance has its own parameters (Engine).
-    Inputs offer stems, transpose, utility, denoiser, EQ, gate, compressor, limiter; buses utility, EQ, compressor,
-    limiter and (hardware outputs) correction. builtinMask holds kFxInstances bits per effect (64 bits).
+    up to kFxInstances times (Stems, Transpose, Studio Voice once, Sidechain EQ twice: Engine::maxInstances); every
+    instance has its own parameters (Engine). Every channel may have every effect (allowedFx); the "+" menu offers
+    the usual ones of the kind of channel (typicalFx). builtinMask holds kFxInstances bits per effect (64 bits).
     utility took the place (and value) of the former phase block: session files with builtin="phase" load as utility.
     correction is shown as "Speaker Correction" (room + speakers), headphone = "Headphone Correction" (id "hpcorr").
     voice = "Studio Voice" (one knob for a whole vocal chain, core/VoiceFx.h), saturation. (The Match EQ block of 13.11. is part of the EQ since 14.11.)
@@ -155,7 +155,8 @@ private:
     juce::MidiBuffer midiIn;   // this block's MIDI input (addMidi)
     std::atomic<uint32_t> version { 0 };
     std::vector<std::unique_ptr<PluginSlot>> slots;
-    juce::AudioBuffer<float> work;
+    juce::AudioBuffer<float> work;   // the audio thread resizes it within its capacity (processPlugin)
+    int workChannels = 0, workSamples = 0;   // capacity of work
     juce::MidiBuffer midi;
     double sr = 48000.0;
     int block = 512;
