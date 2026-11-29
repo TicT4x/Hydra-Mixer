@@ -276,6 +276,14 @@ struct Server::Impl
                 respond (c, "400 Bad Request", "text/plain", "WebSocket expected", 18);
                 return;
             }
+            // Browsers let any web page open a WebSocket to any address: only Hydra's own page may (its origin is
+            // the host it was loaded from). Clients without an Origin (apps, tests) are not browsers.
+            const auto origin = header ("Origin");
+            if (origin.isNotEmpty() && ! origin.fromFirstOccurrenceOf ("://", false, false).equalsIgnoreCase (header ("Host")))
+            {
+                respond (c, "403 Forbidden", "text/plain", "Forbidden", 9);
+                return;
+            }
             c.out += "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
                    + acceptKey (key).toStdString() + "\r\n\r\n";
             c.ws = true;
