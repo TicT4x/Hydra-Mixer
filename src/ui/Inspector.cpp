@@ -379,7 +379,7 @@ constexpr float kVoiceRise = 0.12f, kVoiceFall = 0.4f;
 
 /** Base for floating advanced panels: controls grouped on captioned cards (knobs with label and value,
     each group's switch in the caption). Polls its live displays at 30 Hz while open. */
-class AdvancedPanel : public juce::Component, private juce::Timer
+class AdvancedPanel : public juce::Component, public ShownTimer
 {
 public:
     AdvancedPanel() { startTimerHz (30); }
@@ -953,7 +953,7 @@ private:
     Vertical axis in dB (-60 dB at the centre line, 0 dBFS at the edges), so the coloured band is exactly the
     reduction in dB and starts where the signal crosses THRESHOLD. Reads CompScope, which the audio thread fills only
     while views > 0 (counted here too). */
-class CompWave final : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
+class CompWave final : public juce::Component, public juce::SettableTooltipClient, public ShownTimer
 {
 public:
     explicit CompWave (CompFx& f) : fx (f)
@@ -1207,7 +1207,7 @@ private:
 //==============================================================================
 /** Correction stage of a hardware output (room + speakers): ON, the profile's curve, name and size.
     The expand button (or a click on the curve) opens the Correction window with everything else. */
-class CorrectionSection final : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
+class CorrectionSection final : public juce::Component, public juce::SettableTooltipClient, public ShownTimer
 {
 public:
     CorrectionSection (UiContext& c, int channel, int instance, const juce::String& title, juce::Colour col)
@@ -1331,7 +1331,7 @@ private:
 //==============================================================================
 /** Headphone Correction block: which headphones, what they should sound like (menus), the correction curve and
     AMOUNT. The expand button (or a click on the curve) opens the window with searchable lists and the full graph. */
-class HeadphoneSection final : public juce::Component, private juce::Timer
+class HeadphoneSection final : public juce::Component, public ShownTimer
 {
 public:
     HeadphoneSection (UiContext& c, int channel, int instance, const juce::String& title)
@@ -2784,7 +2784,7 @@ private:
 
 /** Studio Voice: a profile, one AMOUNT knob, what it does right now (leveling, compression), "Learn my mic"
     (Engine::startVoiceLearn) and a button that turns it into the real effects (Engine::convertVoice). */
-class VoiceUnit final : public juce::Component, private juce::Timer
+class VoiceUnit final : public juce::Component, public ShownTimer
 {
 public:
     VoiceUnit (UiContext& c, int channel, int instance, const juce::String& title)
@@ -3449,7 +3449,7 @@ private:
 
 /** Saturation block: CLEAN / TAPE / TUBE, tape speed next to it in TAPE, DRIVE / WARMTH / MIX / OUTPUT. WARMTH means
     something different per mode, its tooltip follows the mode. The gear opens the window with the live pictures. */
-class SaturationUnit final : public juce::Component, private juce::Timer
+class SaturationUnit final : public juce::Component, public ShownTimer
 {
 public:
     SaturationUnit (UiContext& c, ChannelFx& s, SaturationFx& f, const juce::String& title)
@@ -3535,7 +3535,7 @@ namespace dsui
     the reduction hanging from the top, the level of the sibilance band (thin line) and the threshold (dashed, drag
     it). Vertical axis in dB (-60 dB at the centre line, 0 dBFS at the edges). Reads DeEsserScope, which the audio
     thread fills only while this view exists. */
-class Scope final : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
+class Scope final : public juce::Component, public juce::SettableTooltipClient, public ShownTimer
 {
 public:
     explicit Scope (DeEsserFx& f) : fx (f)
@@ -3831,7 +3831,7 @@ namespace rvui
 /** Picture of the reverb's envelope (level over time): pre-delay gap, build-up (diffusion), the decay of the mids
     (filled) and of the highs (line, shorter with a darker TONE). Drawn from the parameters (no audio): repaints only
     when one of them changes (checked 10 Hz). */
-class Envelope final : public juce::Component, private juce::Timer
+class Envelope final : public juce::Component, public ShownTimer
 {
 public:
     Envelope (ReverbFx& f, bool large) : fx (f), big (large)
@@ -4116,7 +4116,7 @@ void showSourceMenu (UiContext& ctx, int channel, SidechainFx& sc, juce::Compone
 /** Live curve of a Sidechain EQ: what it cuts right now (filled), in Auto mode the key's level per band (faint bars)
     and the LOW..HIGH region, in Bands mode each band's range at full key (dashed) and its dot. Repaints only when
     something it shows changed (checked 30 Hz). */
-class Graph final : public juce::Component, private juce::Timer
+class Graph final : public juce::Component, public ShownTimer
 {
 public:
     explicit Graph (SidechainFx& f, bool large) : fx (f), big (large)
@@ -4414,7 +4414,7 @@ private:
 } // namespace scui
 
 /** Sidechain EQ block: key channel (chip), AUTO / BANDS, the live curve, AMOUNT (+ DEPTH in Auto). */
-class SidechainUnit final : public juce::Component, private juce::Timer
+class SidechainUnit final : public juce::Component, public ShownTimer
 {
 public:
     SidechainUnit (UiContext& c, int ch, SidechainFx& f, const juce::String& title)
@@ -5104,7 +5104,7 @@ private:
     Every block can be moved (drag its header / card); right-click a block: copy, cut, paste, duplicate,
     delete; right-click the empty space: copy / paste the whole chain, add effects. The row scrolls sideways.
     While the chain is bypassed (inspector header) the blocks are drawn dimmed. */
-class FxRack final : public juce::Component, public juce::DragAndDropTarget, private juce::Timer
+class FxRack final : public juce::Component, public juce::DragAndDropTarget, public ShownTimer
 {
 public:
     FxRack (UiContext& c, int ch, std::function<void()> scan)

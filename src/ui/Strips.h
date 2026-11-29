@@ -1,5 +1,6 @@
 #pragma once
 #include "Widgets.h"
+#include "VBlank.h"
 #include "EffectBrowser.h"
 
 namespace hydra
@@ -183,7 +184,7 @@ private:
         juce::Point<float> target, shown;
         juce::Point<int> lastSet;
         double lastFrame = 0.0;
-        std::unique_ptr<juce::VBlankAttachment> vblank;   // only while gliding
+        std::unique_ptr<VBlank> vblank;   // only while gliding
     };
     struct Content final : juce::Component
     {
@@ -372,7 +373,7 @@ private:
     float selAnim[kGroups] {};   // 0..1: how far a group's caption selection is open (glides, captionFrame)
     bool captionGliding = false;
     double captionLastFrame = 0.0;
-    std::unique_ptr<juce::VBlankAttachment> captionVBlank;   // only while the selection glides
+    std::unique_ptr<VBlank> captionVBlank;   // only while the selection glides
     bool captionClick = false;   // this mouse-down selected a caption (the click-elsewhere listener ignores it)
     struct ClickElsewhere final : juce::MouseListener
     {

@@ -882,7 +882,7 @@ void StripPane::View::mouseWheelMove (const juce::MouseEvent& e, const juce::Mou
     {
         gliding = true;
         lastFrame = 0.0;
-        if (vblank == nullptr) vblank = std::make_unique<juce::VBlankAttachment> (this, [this] (double t) { glideFrame (t); });
+        if (vblank == nullptr) vblank = std::make_unique<VBlank> (this, [this] (double t) { glideFrame (t); });
     }
 }
 
@@ -1548,7 +1548,7 @@ void StripArea::startCaptionGlide()
     captionGliding = true;
     captionLastFrame = 0.0;
     if (captionVBlank == nullptr)
-        captionVBlank = std::make_unique<juce::VBlankAttachment> (this, [this] (double t) { captionFrame (t); });
+        captionVBlank = std::make_unique<VBlank> (this, [this] (double t) { captionFrame (t); });
 }
 
 void StripArea::captionFrame (double t)
