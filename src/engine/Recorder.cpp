@@ -1546,6 +1546,9 @@ bool Recorder::startExport (const ExportOptions& o, juce::String& error)
 
 void Recorder::exportThread (ExportOptions o, juce::File dir)
 {
+    // The tracks' effect chains run here: decaying tails (EQ / compressor states, reverbs) must not turn into
+    // denormals, which are up to a hundred times slower (the audio thread sets the same).
+    const juce::ScopedNoDenormals noDenormals;
     const RecProjectData data = project;   // the message thread does not edit meanwhile (the window is locked)
     const int T = (int) data.tracks.size();
     const double engineRate = o.withMixer ? sampleRate.load() : data.sampleRate;

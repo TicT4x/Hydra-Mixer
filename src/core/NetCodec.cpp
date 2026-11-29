@@ -99,7 +99,8 @@ void decodePcm (Codec codec, const uint8_t* in, int channels, int frames, float*
                 }
                 case Codec::float32:
                     std::memcpy (&v, in, 4);
-                    if (! std::isfinite (v)) v = 0.0f;   // never let a broken packet poison the mix
+                    // Never let a broken or forged packet poison the mix: no NaN / inf, nothing above +12 dBFS.
+                    v = std::isfinite (v) ? juce::jlimit (-4.0f, 4.0f, v) : 0.0f;
                     in += 4;
                     break;
                 default:

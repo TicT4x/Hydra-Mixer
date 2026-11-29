@@ -59,6 +59,7 @@ private:
 
     void run()
     {
+        const juce::ScopedNoDenormals noDenormals;   // like the audio thread, whose frames it computes
         DWORD task = 0;
         if (HANDLE mmcss = AvSetMmThreadCharacteristicsW (L"Pro Audio", &task)) AvSetMmThreadPriority (mmcss, AVRT_PRIORITY_HIGH);
         else SetThreadPriority (GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);

@@ -604,6 +604,7 @@ struct Hub::Impl
     //==========================================================================
     void run()
     {
+        const juce::ScopedNoDenormals noDenormals;   // Opus and the resampler of the network streams run here
         DWORD task = 0;
         HANDLE mmcss = AvSetMmThreadCharacteristicsW (L"Pro Audio", &task);
         HANDLE timer = CreateWaitableTimerExW (nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);

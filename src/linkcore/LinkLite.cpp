@@ -229,7 +229,7 @@ void decodePcm (Codec codec, const uint8_t* in, int channels, int frames, float*
             else
             {
                 std::memcpy (&v, in, 4);
-                if (! std::isfinite (v)) v = 0.0f;
+                v = std::isfinite (v) ? (v < -4.0f ? -4.0f : v > 4.0f ? 4.0f : v) : 0.0f;   // as NetCodec: at most +12 dBFS
                 in += 4;
             }
             out[c][i] = v;
