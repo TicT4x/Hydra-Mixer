@@ -207,8 +207,9 @@ hydra_use_camera(HydraMixer)
 
 if(MSVC)
     # Realtime audio: aggressive optimisation, AVX2 vectorisation, fast float maths.
+    # HYDRA_WARNINGS=ON: /W4 for a cleanup pass (tools/warnings.ps1), otherwise /W3.
     target_compile_options(HydraMixer PRIVATE
-        /W3 /permissive- /Zc:__cplusplus /MP
+        $<IF:$<BOOL:${HYDRA_WARNINGS}>,/W4,/W3> /permissive- /Zc:__cplusplus /MP
         $<$<CONFIG:Release,RelWithDebInfo>:/O2 /Oi /Ot /arch:AVX2 /fp:fast>)
     if(HYDRA_FAST)
         target_link_options(HydraMixer PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/INCREMENTAL /OPT:NOREF /OPT:NOICF>)

@@ -14,7 +14,6 @@ struct CorrectionProfile
         (1 was a separate "Speaker" kind once and is read as room). */
     enum class Kind { room = 0, headphone = 2, other = 3 };
     static constexpr Kind kKinds[] = { Kind::room, Kind::headphone, Kind::other };
-    static juce::String kindName (Kind k) { return k == Kind::headphone ? "Headphone" : k == Kind::other ? "Other" : "Room + Speaker"; }
 
     struct Band
     {

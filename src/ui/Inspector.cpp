@@ -2283,7 +2283,6 @@ public:
     }
 
     /** For the screenshots: fold the models in / out at once. */
-    void showModels (bool o) { setModelsOpen (o); modelsPos = modelsTarget(); applySize(); }
 
 private:
     static constexpr int kWidth = 720, kButtonWidth = 92;
@@ -5537,8 +5536,6 @@ private:
         dragIndex = dropIndex = -1;
         selection.erase (std::remove_if (selection.begin(), selection.end(), [this] (int i) { return i < 0 || i >= chain.size(); }), selection.end());
         seenVersion = chain.getVersion();
-        auto& e = ctx.engine;
-        const bool isInput = channel < kMaxInputs || isRecTrackChannel (channel);
         for (int i = 0; i < chain.size(); ++i)
         {
             auto* slot = chain.getSlot (i);

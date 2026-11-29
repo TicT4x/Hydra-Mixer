@@ -220,7 +220,7 @@ void Spotify::save()
     }
     file.getParentDirectory().createDirectory();
     const auto tmp = file.getSiblingFile ("spotify.tmp");
-    if (xml.writeTo (tmp) ) tmp.moveFileTo (file);
+    if (xml.writeTo (tmp)) tmp.moveFileTo (file);
 }
 
 void Spotify::changed()

@@ -550,10 +550,12 @@ private:
         if (p.vacDirect != isVacDirectEnabled())
         {
             setVacDirectEnabled (p.vacDirect);
-            // Streams on cables reopen the other way: let go of them once, then take them again.
+            // Streams on cables reopen the other way: let go of them once, then take them again. A hold of a
+            // running cable job (VacCables, driver restart) stays: it ends that itself.
+            auto held = engine->holdDevice;
             engine->holdDevice = [] (const IoTarget& t) { return vac::isCableEndpoint (t.deviceName); };
             engine->rebuildGraph();
-            engine->holdDevice = nullptr;
+            engine->holdDevice = held;
             engine->rebuildGraph();
         }
         applyRemote();    // first: a new access code goes into Hydra Link's config (phones get it when they pair)

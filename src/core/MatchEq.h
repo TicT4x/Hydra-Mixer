@@ -96,9 +96,6 @@ double wantedDb (const Curve& from, const Curve& to, double f, float strength, c
 std::vector<CorrectionProfile::Band> fit (const Curve& from, const Curve& to, int maxBands, float strength, double sampleRate = 48000.0,
                                           const Curve* extra = nullptr, const FitLimits& limits = {});
 
-/** The long-term spectrum of an audio file (WAV, AIFF, FLAC, Ogg, MP3; channels summed, any rate). Blocking: run it on
-    a worker. cancel stops it (returns false). */
-bool analyseFile (const juce::File& file, Curve& out, juce::String& error, const std::atomic<bool>& cancel);
 
 //==============================================================================
 // Fine resolution (the Match function of the EQ, 14.11.): 1/48 octave from 20 Hz to 20.5 kHz, like the Match EQs of

@@ -92,8 +92,6 @@ public:
         setMouseCursor (clickable && ! drawn.isEmpty() && picture().contains (e.position) ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::NormalCursor);
     }
 
-    bool marking() const { return juce::Time::getMillisecondCounterHiRes() - markAt < 1600.0; }
-
 private:
     /** The upright camera picture on screen (without the black bars of the fitting). */
     juce::Rectangle<float> picture() const

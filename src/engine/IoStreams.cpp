@@ -355,13 +355,8 @@ struct StallWatch
     int quietPolls = 0;
 };
 
-/** Input from a JUCE device (WASAPI shared / low latency / exclusive). */
-/** Software endpoints (virtual cables, Voicemeeter): timer-driven, rare late wake-ups. */
-bool isVirtualCableName (const juce::String& n)
-{
-    return n.containsIgnoreCase ("Cable") || n.containsIgnoreCase ("Virtual Audio") || n.containsIgnoreCase ("Voicemeeter");
-}
-
+/** Input from a JUCE device (WASAPI shared / low latency / exclusive). Software endpoints (virtual cables,
+    Voicemeeter) are timer-driven with rare late wake-ups: they keep their buffer after a dropout (preferStable). */
 class DeviceInput final : public AsyncInput, private juce::AudioIODeviceCallback
 {
 public:
@@ -376,7 +371,7 @@ public:
         error = device->open (ins, {}, rate, pickBuffer (*device));
         if (error.isNotEmpty()) return false;
 
-        preferStable = isVirtualCableName (name);
+        preferStable = isSoftwareEndpointName (name);
         setup (device->getCurrentSampleRate(), device->getCurrentBufferSizeSamples(), numCh, engRate, engBlock);
         deviceLatencyFrames = device->getInputLatencyInSamples();
         return true;
@@ -417,7 +412,7 @@ public:
         error = device->open ({}, outs, rate, pickBuffer (*device));
         if (error.isNotEmpty()) return false;
 
-        preferStable = isVirtualCableName (name);
+        preferStable = isSoftwareEndpointName (name);
         setup (device->getCurrentSampleRate(), device->getCurrentBufferSizeSamples(), numCh, engRate, engBlock);
         deviceLatencyFrames = device->getOutputLatencyInSamples();
         return true;
@@ -1253,8 +1248,7 @@ std::vector<VirtualCable> findVirtualCables (const juce::StringArray& outs, cons
     {
         // VB-Cable / Hi-Fi Cable / VB-Audio Point, Virtual Audio Cable, other virtual drivers with both sides.
         // Voicemeeter is not a cable here (it is reached with Loopback).
-        return ! n.containsIgnoreCase ("Voicemeeter")
-            && (n.containsIgnoreCase ("Cable") || n.containsIgnoreCase ("Virtual") || n.containsIgnoreCase ("VB-Audio"));
+        return isSoftwareEndpointName (n) && ! n.containsIgnoreCase ("Voicemeeter");
     };
 
     for (auto& play : outs)

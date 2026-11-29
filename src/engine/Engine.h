@@ -310,7 +310,7 @@ struct StemsFx
     /** Linear gain of each stem: mute = 0; while any stem is soloed, only soloed ones play (also a muted one). In Live mode (no
         guitar) the guitar follows the rest, which contains it. Any thread. */
     void gains (float* out) const noexcept;
-    /** Levels of the stems (before their gains, peak since the last take) for two readers: the window (0) and the
+    /** Levels of the stems (before their gains, peak since the last take) for three readers: the window (0), the
         block's knobs (1) and Hydra Remote (2, a dashboard's stems widget). Measured only while meterUsers > 0
         (one atomic read per block otherwise). */
     enum Reader { window = 0, block = 1, remote = 2, numReaders };

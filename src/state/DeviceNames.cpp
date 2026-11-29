@@ -57,8 +57,7 @@ struct Endpoint
     /** Software device (virtual driver): root-enumerated, or a known virtual device by name. */
     bool isSoftware() const
     {
-        return enumerator.equalsIgnoreCase ("ROOT") || friendly.containsIgnoreCase ("Voicemeeter")
-            || friendly.containsIgnoreCase ("Cable") || friendly.containsIgnoreCase ("Virtual");
+        return enumerator.equalsIgnoreCase ("ROOT") || isSoftwareEndpointName (friendly);
     }
 };
 

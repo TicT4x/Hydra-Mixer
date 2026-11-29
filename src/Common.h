@@ -95,4 +95,13 @@ inline juce::String channelCode (int selectIndex)
     return selectIndex < kMaxInputs ? "IN " + juce::String (selectIndex + 1) : busLabel (selectIndex - kMaxInputs);
 }
 
+/** A software endpoint by its Windows name: a virtual cable (VAC, VB-Cable, Hi-Fi Cable, VB-Audio Point, other
+    virtual drivers) or Voicemeeter. One rule for every place that asks (streams that keep their buffer, the cable
+    finder, the setup wizard, renaming); they used to differ (29.11.). */
+inline bool isSoftwareEndpointName (const juce::String& n)
+{
+    return n.containsIgnoreCase ("Cable") || n.containsIgnoreCase ("Virtual") || n.containsIgnoreCase ("VB-Audio")
+        || n.containsIgnoreCase ("Voicemeeter");
+}
+
 } // namespace hydra

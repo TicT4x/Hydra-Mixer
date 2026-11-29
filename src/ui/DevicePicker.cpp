@@ -46,17 +46,6 @@ public:
         repaint();
     }
     void setSelected (int index) { if (index != selected) { selected = index; repaint(); } }
-    /** Top of the row of a model index (to scroll it into view), -1 if absent. */
-    int rowTop (int index) const
-    {
-        int y = 0;
-        for (auto& r : rows)
-        {
-            if (! r.header && r.index == index) return y;
-            y += heightOf (r);
-        }
-        return -1;
-    }
 
     void paint (juce::Graphics& g) override
     {
@@ -831,13 +820,6 @@ void DevicePicker::loadOptions (Device& d)
         IoTarget t = d.stream; t.channel = c; t.mono = true;
         d.options.push_back ({ "Mono " + juce::String (c + 1), names[c], t });
     }
-}
-
-//==============================================================================
-bool DevicePicker::showsVacCables() const
-{
-    auto* vac = ctx.session != nullptr ? ctx.session->vacCables : nullptr;
-    return vac != nullptr && vac->isAvailable() && category >= 0 && categories[(size_t) category].name == "Virtual Cable";
 }
 
 void DevicePicker::changeListenerCallback (juce::ChangeBroadcaster*)

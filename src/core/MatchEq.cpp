@@ -283,35 +283,6 @@ std::vector<CorrectionProfile::Band> fit (const Curve& from, const Curve& to, in
     return d.profile.bands;
 }
 
-bool analyseFile (const juce::File& file, Curve& out, juce::String& error, const std::atomic<bool>& cancel)
-{
-    juce::AudioFormatManager fm;
-    fm.registerBasicFormats();
-    std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (file));
-    if (reader == nullptr) { error = "This file cannot be read (WAV, AIFF, FLAC, Ogg and MP3 work)"; return false; }
-    if (reader->lengthInSamples < (juce::int64) (reader->sampleRate * 3.0)) { error = "The file is shorter than 3 seconds"; return false; }
-    Analyzer a;
-    a.reset (reader->sampleRate, 20.0 * 60.0);
-    const int chans = juce::jmax (1, (int) reader->numChannels);
-    juce::AudioBuffer<float> buf (chans, 65536);
-    std::vector<float> mono (65536);
-    for (juce::int64 pos = 0; pos < reader->lengthInSamples; pos += buf.getNumSamples())
-    {
-        if (cancel.load()) { error = "Cancelled"; return false; }
-        const int n = (int) juce::jmin ((juce::int64) buf.getNumSamples(), reader->lengthInSamples - pos);
-        reader->read (&buf, 0, n, pos, true, true);
-        for (int i = 0; i < n; ++i)
-        {
-            float v = 0.0f;
-            for (int c = 0; c < chans; ++c) v += buf.getSample (c, i);
-            mono[(size_t) i] = v / (float) chans;
-        }
-        a.feed (mono.data(), n);
-    }
-    if (! a.result (out, 2.0)) { error = "The file is (almost) silent"; return false; }
-    return true;
-}
-
 //==============================================================================
 // Fine resolution
 double fineAt (const Fine& c, double f)

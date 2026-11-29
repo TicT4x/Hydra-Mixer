@@ -49,19 +49,13 @@ private:
     std::vector<float> poly;   // [phase][tap]
 };
 
-/** BS-RoFormer's ONNX export splits tensors in halves with Split nodes (GLU of the mask estimators); DirectML
-    computes some of them wrongly (output off by 80 %, found 10.11. against the PyTorch reference). Every equal
-    two-way Split is replaced by two Slice nodes (Shape -> half -> Slice), which is the same maths. Works on the
-    protobuf directly (no ONNX library). Returns the number of Splits replaced, -1 if the file is not a model
-    this can handle (then nothing is written). */
-int patchSplits (const juce::MemoryBlock& model, juce::MemoryBlock& out);
-
-/** HT-Demucs' ONNX export does its inverse STFT with 1-D ConvTranspose nodes (kernel 4096, stride 1024); DirectML
-    runs out of memory on them (E_OUTOFMEMORY on an 8 GB GPU, 10.11.). Each such node (group 1, no padding, no bias,
-    kernel a multiple of the stride) becomes MatMul (frames) + overlap-add of kernel / stride shifted parts, the
-    same maths. Returns the number of nodes replaced, -1 if the file cannot be handled. */
-int patchConvTranspose (const juce::MemoryBlock& model, juce::MemoryBlock& out);
-
-/** Both fixes (what a model gets after its download). Returns the number of nodes replaced, -1 on failure. */
+/** What a model gets after its download, two fixes on the protobuf directly (no ONNX library), both the same maths:
+    - BS-RoFormer's ONNX export splits tensors in halves with Split nodes (GLU of the mask estimators); DirectML
+      computes some of them wrongly (output off by 80 %, found 10.11. against the PyTorch reference). Every equal
+      two-way Split becomes two Slice nodes (Shape -> half -> Slice).
+    - HT-Demucs' ONNX export does its inverse STFT with 1-D ConvTranspose nodes (kernel 4096, stride 1024); DirectML
+      runs out of memory on them (E_OUTOFMEMORY on an 8 GB GPU, 10.11.). Each such node (group 1, no padding, no
+      bias, kernel a multiple of the stride) becomes MatMul (frames) + overlap-add of kernel / stride shifted parts.
+    Returns the number of nodes replaced, -1 if the file is not a model this can handle (then nothing is written). */
 int patchForDirectML (const juce::MemoryBlock& model, juce::MemoryBlock& out);
 } // namespace hydra::stems

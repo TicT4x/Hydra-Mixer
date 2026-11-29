@@ -149,11 +149,9 @@ protected:
 
     /** Draws learn highlight / mapping badge on top of the control. */
     void paintOverChildren (juce::Graphics&) override;
-    bool isArmed() const noexcept { return armed; }
     /** Shows an inline text field over area to type a value (Enter = apply, Esc = cancel). */
     void editValueAsText (juce::Rectangle<int> area);
     bool isEditingText() const noexcept { return valueEditor != nullptr; }
-    bool hasCustomMidiRange() const noexcept { return mapped && (midiMin != 0.0f || midiMax != 1.0f); }
     float midiMin = 0.0f, midiMax = 1.0f; // calibrated MIDI range (normalised)
     UiContext& ctx;
 
@@ -324,7 +322,6 @@ class ChoiceSegments final : public ParamControl
 public:
     /** values: parameter value of each segment (default: segment i = value i), so only some choices can be offered. */
     ChoiceSegments (UiContext& c, Param& p, juce::Colour accent, juce::StringArray labels = {}, std::vector<int> values = {});
-    int getNumSegments() const noexcept { return labels.size(); }
     void paint (juce::Graphics&) override;
 
 private:

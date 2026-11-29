@@ -1705,16 +1705,6 @@ void StripArea::beginReorder()
     repaint();
 }
 
-void StripArea::endReorder()
-{
-    if (! reordering) return;
-    reordering = false;
-    for (auto& layer : layers) layer.reset();
-    reorderBar.reset();
-    resized();
-    repaint();
-}
-
 std::array<std::vector<int>, 3> StripArea::getShownOrder() const
 {
     std::array<std::vector<int>, 3> order;

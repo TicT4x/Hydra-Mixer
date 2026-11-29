@@ -53,7 +53,6 @@ public:
     void setMatch (eqmatch::State*);
     /** Left / right or mid / side: which side is shown and edited (0 = left / mid, 1 = right / side, 2 = both). */
     void setViewSide (int s) { if (s != viewSide) { viewSide = s; seen = 0; matchSeen = ~0ull; rebuildCurve(); rebuildMatch(); repaint(); } }
-    int getViewSide() const noexcept { return viewSide; }
 
 private:
     eqmatch::State* match = nullptr;

@@ -36,8 +36,6 @@ public:
     /** Closed: finished = true when the last step was done (or the tour was ended), else paused at `step`. */
     std::function<void (bool finished, int step)> onClose;
 
-    Kind getKind() const noexcept { return kind; }
-    int getStep() const noexcept { return current; }
     int getNumSteps() const noexcept;
     /** Esc from the main window while the user works inside the spotlight. */
     void pause();

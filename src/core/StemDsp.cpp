@@ -169,7 +169,7 @@ void Resampler::process (const float* in, int inLen, double start, float* out, i
 }
 
 //==============================================================================
-// Minimal protobuf reading / writing for patchSplits (onnx.proto field numbers).
+// Minimal protobuf reading / writing for patchForDirectML (onnx.proto field numbers).
 namespace
 {
 struct PbReader
@@ -468,9 +468,6 @@ int rewriteGraph (const juce::MemoryBlock& model, juce::MemoryBlock& result,
     return replaced;
 }
 } // namespace
-
-int patchSplits (const juce::MemoryBlock& model, juce::MemoryBlock& out) { return rewriteGraph (model, out, replaceSplit); }
-int patchConvTranspose (const juce::MemoryBlock& model, juce::MemoryBlock& out) { return rewriteGraph (model, out, replaceConvTranspose); }
 
 int patchForDirectML (const juce::MemoryBlock& model, juce::MemoryBlock& out)
 {

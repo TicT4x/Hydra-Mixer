@@ -262,7 +262,6 @@ public:
         beside it, collapse (the group shrinks to a narrow summary: level, mute, solo of each channel) and pin
         (the group is always shown in full, the others scroll). Esc, a click elsewhere or on the caption again
         ends it. Both are stored (<APP stripCollapsed / stripPinned>, bits 0..2), default off. */
-    bool hasCaptionSelection() const noexcept { return captionSel >= 0; }
     void clearCaptionSelection();
     void toggleCollapsed (int group);
     void togglePinned (int group);
@@ -276,7 +275,6 @@ public:
         outputs, virtual outputs); a bar with Done / Discard appears above them. The engine is not touched
         until onReorderDone applies getShownOrder(); rebuild() leaves the mode (and shows the real order). */
     void beginReorder();
-    void endReorder();
     bool isReordering() const noexcept { return reordering; }
     /** Shown order of each group as slot indices: [0] inputs, [1] H buses, [2] V buses. */
     std::array<std::vector<int>, 3> getShownOrder() const;

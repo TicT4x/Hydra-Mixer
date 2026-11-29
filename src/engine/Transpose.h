@@ -68,7 +68,6 @@ struct TransposeFx
     }
     /** Last result (valid after done; also after a restart from key / cents). */
     const dsp::KeyResult& getResult() const noexcept { return result; }
-    bool lastRunApplied() const noexcept { return applied; }
     /** Any thread: Find Key / Add Part / Auto Tune is listening (the audio thread feeds it). */
     bool isListening() const noexcept { return capture.load (std::memory_order_relaxed) != nullptr; }
 

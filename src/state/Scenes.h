@@ -29,7 +29,6 @@ public:
     const Scene& get (int i) const            { return scenes[(size_t) i]; }
     /** The scene last recalled or saved (the one being edited), -1 if none. */
     int getCurrent() const noexcept           { return current; }
-    void setCurrent (int i)                   { current = juce::isPositiveAndBelow (i, size()) ? i : -1; ++version; }
 
     /** Adds a scene holding the current mixer state; returns its index or -1 if all kMaxScenes are used. */
     int addFromMixer (const juce::String& name);

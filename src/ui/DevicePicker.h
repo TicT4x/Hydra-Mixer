@@ -39,7 +39,6 @@ private:
 
     void timerCallback() override;
     void changeListenerCallback (juce::ChangeBroadcaster*) override;   // VacCables: cables added / removed / renamed
-    bool showsVacCables() const;
     bool isCurrentDevice (const Device&, const IoTarget& cur) const;   // apps: one of the channel's apps
     /** Codes of the other active channels on this stream ("In 2, A1"); exact: only those whose channels overlap t's. */
     juce::String usedBy (const IoTarget& t, bool exact) const;

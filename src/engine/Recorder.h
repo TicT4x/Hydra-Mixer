@@ -101,7 +101,6 @@ public:
     /** While a multitrack take is recorded (message thread): its tracks (names of the inputs, input slots). */
     int getTakeTrackCount() const                 { return recording.load() && recSeparate.load() ? (int) take.size() : 0; }
     juce::String getTakeTrackName (int k) const   { return juce::isPositiveAndBelow (k, (int) take.size()) ? take[(size_t) k].name : juce::String(); }
-    int getTakeTrackInput (int k) const           { return juce::isPositiveAndBelow (k, (int) take.size()) ? take[(size_t) k].input : -1; }
 
     /** Moves the playback position (like clicking into a DAW's timeline). While stopped, it sets
         where the next PLAY starts. */
@@ -221,7 +220,6 @@ private:
     bool startInputRecording (double sr);
     void finishInputRecording();
     void loadProjectInternal (const juce::File& file, const RecProjectData& data, const juce::XmlElement* settings);
-    void restartProjectSource();   // writerLock held: new clips / position
     void exportThread (ExportOptions, juce::File dir);
     std::unique_ptr<juce::AudioFormatWriter> makeWriter (const juce::File&, double rate, int channels, int bits, juce::String& error);
     double projectEnd() const;   // where playback of the project stops (loop end or the end of the last clip)

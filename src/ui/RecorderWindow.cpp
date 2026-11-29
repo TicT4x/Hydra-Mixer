@@ -136,7 +136,6 @@ public:
     double rangeA = 0.0, rangeB = 0.0;
     int rangeTrackA = 0, rangeTrackB = 0;
     void clearSelection() { selClip = -1; hasRange = false; }
-    bool hasSelection() const { return (selClip >= 0 && selTrack >= 0) || (hasRange && rangeB > rangeA); }
 
     /** Ctrl+E: splits the selected clip at the play position, or every track of the range at its edges,
         or every track at the play position. */

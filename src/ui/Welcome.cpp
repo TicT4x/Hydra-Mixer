@@ -350,7 +350,7 @@ public:
             if (! asio && ! windows) continue;
             for (auto& n : t->getDeviceNames (false))
             {
-                if (isCableName (n)) continue;   // a virtual cable / Voicemeeter's virtual ASIO is no main device
+                if (isSoftwareEndpointName (n)) continue;   // a virtual cable / Voicemeeter's virtual ASIO is no main device
                 if (current.typeName == type && current.deviceName == n) sel = (int) items.size();
                 items.push_back ({ n, asio ? "ASIO driver: lowest latency, for audio interfaces" : "Windows device: works with any sound card",
                                    {}, asio ? theme::accentIn : theme::accentHw });
@@ -367,10 +367,6 @@ public:
                       juce::dontSendNotification);
     }
 
-    static bool isCableName (const juce::String& n)
-    {
-        return n.containsIgnoreCase ("cable") || n.containsIgnoreCase ("voicemeeter") || n.containsIgnoreCase ("virtual");
-    }
     juce::String heading() const override { return "Your main audio device"; }
     juce::String intro() const override { return "Pick the interface or sound card your speakers or headphones are connected to."; }
     bool canContinue() const override { return list.getSelected() >= 0 || choices.empty(); }
