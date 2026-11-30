@@ -398,12 +398,6 @@ public:
         g.setColour (theme::textDim);
         g.setFont (theme::font (14.0f, true));
         g.drawFittedText ("No recording open", r.removeFromTop (24), juce::Justification::centred, 1);
-        g.setColour (theme::textFaint);
-        g.setFont (theme::font (12.5f));
-        g.drawFittedText ("Left: choose Inputs, arm the inputs to record (red button) and press REC. With \"Separate tracks\" every input "
-                          "gets its own track and WAV file in a new folder; the take opens here for editing.\n"
-                          "Or open an earlier recording with the folder menu at the top.",
-                          r.removeFromTop (80), juce::Justification::centredTop, 5);
     }
 
     void paintRuler (juce::Graphics& g)
@@ -666,6 +660,9 @@ public:
                                              "Ctrl+C / X / V / D: copy, cut, paste at the play position, duplicate. Arrow keys: nudge (Shift: 1 s). "
                                              "Right-click: normalize, fades, gain..."
                     : content() == Content::project && h.track >= 0 ? "Drag: select a range (also over several tracks). Right-click: track menu."
+                    : content() == Content::none ? "Left: choose Inputs, arm the inputs to record (red button) and press REC. With \"Separate tracks\" "
+                                                   "every input gets its own track and WAV file in a new folder; the take opens here for editing.\n"
+                                                   "Or open an earlier recording with the folder menu at the top."
                     : juce::String());
     }
     void mouseExit (const juce::MouseEvent&) override { if (hoverClip.first >= 0) { hoverClip = { -1, -1 }; repaint(); } }
@@ -1144,7 +1141,10 @@ public:
             if (! rec.startExport (o, err)) { dialog::message (this, dialog::Kind::warning, "Export", err); return; }
             if (onDone) onDone();
         };
-        setSize (440, 290);
+        addAndMakeVisible (info);
+        info.setText ("Export\nThe edited tracks as WAV files, named after the tracks, into a new folder \"Export <date>\" next to the "
+                      "recording. The recorded originals stay untouched in the take folder.");
+        setSize (440, 260);
     }
 
     std::function<void()> onDone;
@@ -1157,16 +1157,12 @@ public:
         g.setColour (theme::text);
         g.setFont (theme::font (15.0f, true));
         g.drawText ("Export", t.removeFromTop (22), juce::Justification::centredLeft);
-        g.setColour (theme::textDim);
-        g.setFont (theme::font (11.5f));
-        g.drawFittedText ("The edited tracks as WAV files, named after the tracks, into a new folder \"Export <date>\" next to the "
-                          "recording. The recorded originals stay untouched in the take folder.",
-                          t.removeFromTop (34), juce::Justification::topLeft, 3);
     }
 
     void resized() override
     {
-        auto r = getLocalBounds().reduced (20, 16).withTrimmedTop (64);
+        info.setBounds (getWidth() - 20 - InfoButton::kSize, 19, InfoButton::kSize, InfoButton::kSize);
+        auto r = getLocalBounds().reduced (20, 16).withTrimmedTop (34);
         for (auto* b : { &stems, &mix, &mixer, &loopOnly }) b->setBounds (r.removeFromTop (28));
         r.removeFromTop (6);
         auto row = r.removeFromTop (28);
@@ -1182,6 +1178,7 @@ private:
     juce::ToggleButton stems { "Stems: one file per track" }, mix { "Mixdown: all tracks in one stereo file" },
                        mixer { "With the track settings and effects (fader, pan, mute, solo, chain)" }, loopOnly { "Only the loop range" };
     Chip bits, go { "Export" }, cancel { "Cancel" };
+    InfoButton info;
     int bitDepth = 24;
 };
 

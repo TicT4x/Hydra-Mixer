@@ -777,6 +777,22 @@ struct VoiceDesign
     float ceilingDb = -1.0f;
 };
 
+/** Changes of the user on top of what Studio Voice chooses (its effects shown in the chain, 30.11., wish of the user:
+    "an offset on top"): they stay while AMOUNT moves the chain. Frequencies, times and Q in octaves (x 2^offset), the
+    rest added. bands: the EQ's bands after the high pass (the profile's character or the learned match), by place. At
+    amount 0 Studio Voice still does nothing at all. */
+struct VoiceOffsets
+{
+    static constexpr int kBands = 7;   // VoiceDesign::kMaxMatch
+    float hpfOct = 0.0f;
+    std::array<float, kBands> gainDb {}, freqOct {}, qOct {};
+    float gateThrDb = 0.0f, gateRangeDb = 0.0f, gateReleaseOct = 0.0f;
+    float compInputDb = 0.0f, compThrDb = 0.0f, compRatio = 0.0f, compAttackOct = 0.0f, compReleaseOct = 0.0f, compMakeupDb = 0.0f;
+    float comp2ThrDb = 0.0f, comp2Ratio = 0.0f, comp2AttackOct = 0.0f, comp2ReleaseOct = 0.0f;
+    float satDriveDb = 0.0f, satWarmth = 0.0f, satMix = 0.0f;   // warmth / mix in 0..1
+    float ceilingDb = 0.0f;
+};
+
 /** A few biquads with cached coefficients (the same filters ParamEq runs for these bands). */
 template <int N>
 struct VoiceEq
@@ -908,31 +924,109 @@ public:
     {
         std::array<VoiceBand, VoiceDesign::kMaxMatch> bands {};
         int n = 0;
+        /** What "Learn my mic" heard besides the spectrum (30.11., wish of the user: "adapt the effects more to the
+            microphone, like Ozone's Assistant from a piece of audio"): its pauses, speech level, spread of loud and quiet,
+            peaks over RMS, rumble below the voice. learned = false: the profile's fixed choices. */
+        bool learned = false;
+        float noiseDb = -70.0f, speechDb = -24.0f, rangeDb = 10.0f, crestDb = 15.0f, rumbleDb = 0.0f;
+        /** Peaks of the noise as the gate's detector sees them (instant attack, 5 ms release; 90th percentile of 20 ms
+            pieces of the silence). -120 = not measured. RMS was 10 dB too low for the gate: noise opened it (user 30.11.). */
+        float noisePeakDb = -120.0f;
     };
 
     /** The chain at amount t (0..1) for a measured noise floor and leveling gain (dB, at full amount). match: the
         learned EQ, which replaces the profile's fixed bands (nullptr / empty: the fixed bands). */
-    static VoiceDesign design (int profile, float t, float noiseFloorDb, float levelGainDb, const Match* match = nullptr) noexcept
+    static VoiceDesign design (int profile, float t, float noiseFloorDb, float levelGainDb, const Match* match = nullptr,
+                               const VoiceOffsets* off = nullptr) noexcept
+    {
+        auto d = designRaw (profile, t, noiseFloorDb, levelGainDb, match);
+        if (off != nullptr) applyOffsets (d, *off);
+        return d;
+    }
+
+    /** The user's offsets onto a design, kept inside the ranges of the real effects (what Split writes). */
+    static void applyOffsets (VoiceDesign& d, const VoiceOffsets& o) noexcept
+    {
+        auto oct = [] (float v, float octs, float lo, float hi) { return juce::jlimit (lo, hi, v * std::exp2 (octs)); };
+        d.bands[0].freq = oct (d.bands[0].freq, o.hpfOct, 20.0f, 1000.0f);
+        for (int k = 1; k < d.numBands; ++k)
+        {
+            auto& b = d.bands[(size_t) k];
+            const auto i = (size_t) (k - 1);
+            if (i >= (size_t) VoiceOffsets::kBands) break;
+            b.gainDb = juce::jlimit (-24.0f, 24.0f, b.gainDb + o.gainDb[i]);
+            b.freq = oct (b.freq, o.freqOct[i], 20.0f, 20000.0f);
+            b.q = oct (b.q, o.qOct[i], 0.1f, 100.0f);
+        }
+        d.gate.thresholdDb = juce::jlimit (-80.0f, 0.0f, d.gate.thresholdDb + o.gateThrDb);
+        d.gate.rangeDb = juce::jlimit (-80.0f, 0.0f, d.gate.rangeDb + o.gateRangeDb);
+        d.gate.releaseMs = oct (d.gate.releaseMs, o.gateReleaseOct, 5.0f, 2000.0f);
+        auto comp = [&] (CompSettings& c, float thr, float ratio, float att, float rel)
+        {
+            c.thresholdDb = juce::jlimit (-60.0f, 0.0f, c.thresholdDb + thr);
+            c.ratio = juce::jlimit (1.0f, 20.0f, c.ratio + ratio);
+            c.attackMs = oct (c.attackMs, att, 0.1f, 200.0f);
+            c.releaseMs = oct (c.releaseMs, rel, 5.0f, 3000.0f);
+        };
+        comp (d.comp, o.compThrDb, o.compRatio, o.compAttackOct, o.compReleaseOct);
+        d.comp.inputDb = juce::jlimit (-24.0f, 24.0f, d.comp.inputDb + o.compInputDb);
+        d.comp.makeupDb = juce::jlimit (-12.0f, 24.0f, d.comp.makeupDb + o.compMakeupDb);
+        comp (d.comp2, o.comp2ThrDb, o.comp2Ratio, o.comp2AttackOct, o.comp2ReleaseOct);
+        d.sat.driveDb = juce::jlimit (0.0f, 24.0f, d.sat.driveDb + o.satDriveDb);
+        d.sat.warmth = juce::jlimit (0.0f, 1.0f, d.sat.warmth + o.satWarmth);
+        d.sat.mix = juce::jlimit (0.0f, 1.0f, d.sat.mix + o.satMix);
+        d.ceilingDb = juce::jlimit (-30.0f, 0.0f, d.ceilingDb + o.ceilingDb);
+    }
+
+    static VoiceDesign designRaw (int profile, float t, float noiseFloorDb, float levelGainDb, const Match* match) noexcept
     {
         const auto& rc = recipe (profile);
         t = juce::jlimit (0.0f, 1.0f, t);
         VoiceDesign d;
-        d.bands[0] = { ParamEq::LowCut, 40.0f * std::pow (rc.hpfHz / 40.0f, t), 0.707f, 0.0f };
+        // Adapted to the learned microphone (30.11.; heuristics, see CLAUDE.md "Studio Voice passt sich an"):
+        const bool learned = match != nullptr && match->learned;
+        float hpfHz = rc.hpfHz, ratioScale = 1.0f, attackScale = 1.0f, driveScale = 1.0f, rangeScale = 1.0f;
+        float gateAbove = 15.0f;   // gate threshold above the noise floor (RMS, measured live)
+        float learnedGateDb = -120.0f, rangeCap = 0.0f;
+        if (learned)
+        {
+            // Rumble below the voice (desk, wind, handling): the low cut goes up, at most to 1.5 x / 120 Hz.
+            hpfHz = juce::jmin (120.0f, hpfHz * (1.0f + juce::jlimit (0.0f, 6.0f, match->rumbleDb) / 12.0f));
+            // A voice that swings a lot between loud and quiet gets more compression, an even one less.
+            ratioScale = juce::jlimit (0.75f, 1.5f, match->rangeDb / 10.0f);
+            // Peaks far above the RMS (plosives, close mic): the compressor grabs faster, saturation drives less hard.
+            attackScale = match->crestDb > 18.0f ? 0.6f : match->crestDb < 12.0f ? 1.3f : 1.0f;
+            driveScale = match->crestDb < 12.0f ? 0.6f : match->crestDb > 18.0f ? 1.2f : 1.0f;
+            // Gate: above the noise's peaks (what its detector sees), but below the voice; a quiet room needs little
+            // range, a noisy one more: the pauses end up at least 45 dB under the leveled voice.
+            const float snr = match->speechDb - match->noiseDb;
+            rangeScale = snr > 45.0f ? 0.5f : snr < 25.0f ? 1.3f : 1.0f;
+            rangeCap = snr - 45.0f;
+            if (match->noisePeakDb > -120.0f)
+                learnedGateDb = juce::jmin (match->noisePeakDb + 6.0f, match->speechDb - 3.0f);
+            else
+            {
+                noiseFloorDb = juce::jmax (noiseFloorDb, match->noiseDb);
+                gateAbove = juce::jlimit (12.0f, 18.0f, 0.35f * snr);
+            }
+        }
+        d.bands[0] = { ParamEq::LowCut, 40.0f * std::pow (hpfHz / 40.0f, t), 0.707f, 0.0f };
         d.numBands = 1;
         if (match != nullptr && match->n > 0)
             for (int k = 0; k < match->n && d.numBands < VoiceDesign::kBands; ++k) { auto b = match->bands[(size_t) k]; b.gainDb *= t; d.bands[(size_t) d.numBands++] = b; }
         else
             for (int k = 0; k < rc.numBands; ++k) { auto b = rc.bands[(size_t) k]; b.gainDb *= t; d.bands[(size_t) d.numBands++] = b; }
-        d.gate.thresholdDb = juce::jlimit (-70.0f, -38.0f, noiseFloorDb + 15.0f);
-        d.gate.rangeDb = rc.gateRangeDb * t;
+        // The live floor (RMS of the pauses) still counts when the room gets noisier than when it was learned.
+        d.gate.thresholdDb = juce::jlimit (-75.0f, learned ? -25.0f : -38.0f, juce::jmax (learnedGateDb, noiseFloorDb + gateAbove));
+        d.gate.rangeDb = juce::jmax (-40.0f, juce::jmin (rc.gateRangeDb * rangeScale, learned ? rangeCap : 0.0f)) * t;
         d.gate.attackMs = 2.0f;
         d.gate.holdMs = 150.0f;
         d.gate.releaseMs = rc.gateReleaseMs;
         d.comp.inputDb = levelGainDb * t;
         d.comp.thresholdDb = rc.targetDb + rc.compThrRel;
-        d.comp.ratio = 1.0f + (rc.compRatio - 1.0f) * t;
+        d.comp.ratio = 1.0f + (juce::jmax (1.2f, rc.compRatio * ratioScale) - 1.0f) * t;
         d.comp.kneeDb = rc.compKneeDb;
-        d.comp.attackMs = rc.compAttackMs;
+        d.comp.attackMs = rc.compAttackMs * attackScale;
         d.comp.releaseMs = rc.compReleaseMs;
         d.comp.makeupDb = -d.comp.staticGainDb (rc.targetDb + rc.makeupAtDb);   // speech comes out about as loud as the target
         d.comp.autoMakeup = false;
@@ -941,11 +1035,11 @@ public:
         d.comp2.thresholdDb = rc.targetDb + rc.comp2ThrRel;
         d.comp2.ratio = 1.0f + (rc.comp2Ratio - 1.0f) * t;
         d.comp2.kneeDb = 3.0f;
-        d.comp2.attackMs = rc.comp2AttackMs;
+        d.comp2.attackMs = rc.comp2AttackMs * attackScale;
         d.comp2.releaseMs = rc.comp2ReleaseMs;
         d.comp2.makeupDb = 0.0f;
         d.comp2.autoMakeup = false;
-        d.sat.driveDb = rc.driveDb * t;
+        d.sat.driveDb = rc.driveDb * driveScale * t;
         d.sat.warmth = rc.warmth;
         d.sat.mix = rc.satMix;
         d.sat.outputDb = 0.0f;
@@ -979,6 +1073,7 @@ public:
         sat.prepare (sr);
         limiter.prepare (sr);
         noiseDb = -70.0f;
+        noiseSeeded = false;
         levelPow = -1.0f;
         levelGain.store (0.0f, std::memory_order_relaxed);
         compGr.store (0.0f, std::memory_order_relaxed);
@@ -986,23 +1081,24 @@ public:
     }
 
     /** Audio thread. amount 0..1; at 0 nothing happens (and the state restarts when it comes back). */
-    void process (float* l, float* r, int n, int profile, float amount) noexcept
+    void process (float* l, float* r, int n, int profile, float amount, const VoiceOffsets* off = nullptr) noexcept
     {
         if (amount <= 0.0005f) { if (! idle) { reset(); idle = true; } return; }
         idle = false;
         if (profile != lastProfile) { lastProfile = profile; levelPow = -1.0f; }
 
         const auto& m = matches[(size_t) activeMatch.load (std::memory_order_acquire)];
-        const auto d0 = design (profile, amount, noiseDb, levelGainDb(), &m);
+        const auto d0 = design (profile, amount, noiseDb, levelGainDb(), &m, off);
         eq.process (d0.bands, d0.numBands, sr, l, r, n);
         // Measure after the EQ: noise floor (pauses) and speech level, once per block.
         measure (l, r, n, profile);
-        const auto d = design (profile, amount, noiseDb, levelGainDb(), &m);
+        const auto d = design (profile, amount, noiseDb, levelGainDb(), &m, off);
 
         gate.process (l, r, n, d.gate);
         comp.process (l, r, n, d.comp);
         float gr = comp.lastGr;
-        if (d.comp2On) { comp2.process (l, r, n, d.comp2); gr += comp2.lastGr; }
+        comp1Gr.store (comp.lastGr, std::memory_order_relaxed);
+        if (d.comp2On) { comp2.process (l, r, n, d.comp2); gr += comp2.lastGr; comp2Gr.store (comp2.lastGr, std::memory_order_relaxed); }
         sat.process (l, r, n, d.sat);
         limiter.process (l, r, n, d.ceilingDb);
 
@@ -1011,16 +1107,25 @@ public:
         levelGain.store (d.comp.inputDb, std::memory_order_relaxed);
     }
 
+    /** Audio thread: only measures noise floor and speech level (Studio Voice heading a rack of real blocks runs
+        nothing itself: Engine::updateVoiceRacks turns the blocks with what it measures here, after its EQ). */
+    void analyse (const float* l, const float* r, int n, int profile) noexcept
+    {
+        if (profile != lastProfile) { lastProfile = profile; levelPow = -1.0f; }
+        measure (l, r, n, profile);
+    }
+
     /** The settings right now (message thread: what "Split into effects" writes). */
-    VoiceDesign current (int profile, float amount) const noexcept
+    VoiceDesign current (int profile, float amount, const VoiceOffsets* off = nullptr) const noexcept
     {
         const auto m = getMatch();
-        return design (profile, amount, noiseFloorDb.load (std::memory_order_relaxed), fullLevelGain.load (std::memory_order_relaxed), &m);
+        return design (profile, amount, noiseFloorDb.load (std::memory_order_relaxed), fullLevelGain.load (std::memory_order_relaxed), &m, off);
     }
 
     // For the UI (any thread)
     std::atomic<float> levelGain { 0.0f };     // dB the leveling adds now (at the current amount)
     std::atomic<float> compGr { 0.0f };        // compression of both stages, dB
+    std::atomic<float> comp1Gr { 0.0f }, comp2Gr { 0.0f };   // of each stage (its effects shown in the chain)
     std::atomic<float> gateOpen { 1.0f };      // gate gain 0..1
     std::atomic<float> noiseFloorDb { -70.0f };
     std::atomic<float> fullLevelGain { 0.0f }; // leveling gain at full amount
@@ -1028,14 +1133,25 @@ public:
 private:
     float levelGainDb() const noexcept
     {
-        if (levelPow <= 0.0f) return 0.0f;
         const auto& rc = recipe (lastProfile);
+        if (levelPow <= 0.0f)
+        {
+            // Nothing heard yet: start from the level "Learn my mic" heard (no slow climb at the start).
+            const auto& m = matches[(size_t) activeMatch.load (std::memory_order_acquire)];
+            return m.learned ? juce::jlimit (-12.0f, 18.0f, rc.targetDb - m.speechDb) : 0.0f;
+        }
         return juce::jlimit (-12.0f, 18.0f, rc.targetDb - 10.0f * std::log10 (levelPow + 1.0e-12f));
     }
 
     void measure (const float* l, const float* r, int n, int profile) noexcept
     {
         if (n <= 0) return;
+        if (! noiseSeeded)
+        {
+            const auto& m = matches[(size_t) activeMatch.load (std::memory_order_acquire)];
+            if (m.learned) noiseDb = juce::jlimit (-90.0f, -30.0f, m.noiseDb);
+            noiseSeeded = true;
+        }
         double sum = 0.0;
         for (int i = 0; i < n; ++i) sum += (double) l[i] * l[i] + (double) r[i] * r[i];
         const float ms = (float) (sum / (2.0 * n));
@@ -1064,6 +1180,7 @@ private:
     Saturator sat;
     Limiter limiter;
     float noiseDb = -70.0f;
+    bool noiseSeeded = false;   // the first measurement starts from the learned noise floor
     float levelPow = -1.0f;   // mean power of speech (< 0: nothing heard yet)
     int lastProfile = 0;
     bool idle = true;

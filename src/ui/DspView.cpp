@@ -32,7 +32,15 @@ public:
 
     static constexpr int kPad = 6, kNameW = 210, kTotalW = 180, kHeadH = 26, kRowH = 34, kMinColW = 74;
 
-    int neededWidth() const { return 2 * kPad + kNameW + kTotalW + (int) cols.size() * kMinColW; }
+    /** Columns are equally wide: wide enough for the longest heading shown. */
+    int minColumnWidth() const
+    {
+        int w = kMinColW;
+        for (int c : cols)
+            w = juce::jmax (w, juce::GlyphArrangement::getStringWidthInt (theme::font (11.0f, true), kColumnNames[(size_t) c].toUpperCase()) + 20);
+        return w;
+    }
+    int neededWidth() const { return 2 * kPad + kNameW + kTotalW + (int) cols.size() * minColumnWidth(); }
     int neededHeight() const { return 2 * kPad + kHeadH + (int) rows.size() * kRowH; }
 
     void paint (juce::Graphics& g) override
@@ -136,7 +144,7 @@ public:
     }
 
 private:
-    int columnWidth() const { return juce::jmax (kMinColW, (getWidth() - 2 * kPad - kNameW - kTotalW) / juce::jmax (1, (int) cols.size())); }
+    int columnWidth() const { return juce::jmax (minColumnWidth(), (getWidth() - 2 * kPad - kNameW - kTotalW) / juce::jmax (1, (int) cols.size())); }
     juce::Rectangle<int> rowRect (int i) const { return { kPad, kPad + kHeadH + i * kRowH, getWidth() - 2 * kPad, kRowH - 3 }; }
     int rowAt (juce::Point<int> p) const
     {
@@ -436,6 +444,7 @@ void DspView::measure()
     table->rows = std::move (rows);
     table->cols = std::move (cols);
     if (newLayout || (int) table->rows.size() * Table::kRowH + 2 * Table::kPad + Table::kHeadH != table->getHeight()) resized();
+    if (newLayout || ! fitted) fitWindow();
     if (writeText || newLayout)
     {
         table->repaint();
@@ -509,6 +518,26 @@ void DspView::paint (juce::Graphics& g)
 
     g.setColour (theme::outline.withAlpha (0.7f));
     g.fillRect (18, viewport.getY() - 7, getWidth() - 36, 1);
+}
+
+void DspView::fitWindow()
+{
+    // The window as wide as the table needs (wish of the user 30.11.), when it opens and when columns come or go.
+    auto* win = findParentComponentOfClass<juce::ResizableWindow>();
+    if (win == nullptr || ! win->isOnDesktop()) return;
+    fitted = true;
+    const bool scrollsDown = table->neededHeight() > viewport.getHeight();
+    const int content = juce::jmax (760, table->neededWidth() + 24 + (scrollsDown ? viewport.getScrollBarThickness() : 0));
+    const int border = win->getWidth() - getWidth();
+    auto b = win->getBounds();
+    const int w = content + border;
+    if (w == b.getWidth()) return;
+    auto area = juce::Desktop::getInstance().getDisplays().getDisplayForRect (b) != nullptr
+                    ? juce::Desktop::getInstance().getDisplays().getDisplayForRect (b)->userBounds.getSmallestIntegerContainer() : b;
+    const int newW = juce::jmin (w, area.getWidth());
+    int x = b.getCentreX() - newW / 2;
+    x = juce::jlimit (area.getX(), juce::jmax (area.getX(), area.getRight() - newW), x);
+    win->setBounds (x, b.getY(), newW, b.getHeight());
 }
 
 void DspView::resized()

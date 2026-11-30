@@ -81,6 +81,234 @@ static void loadMoreFx (Engine& engine, const juce::XmlElement& e, int ch)
     }
 }
 
+static std::unique_ptr<juce::XmlElement> inputXml (const Engine& engine, int i)
+{
+    const auto& s = engine.inputs[(size_t) i];
+    auto e = std::make_unique<juce::XmlElement> ("INPUT");
+    e->setAttribute ("index", i);
+    e->setAttribute ("name", s.name);
+    e->addChildElement (s.source.toXml ("SOURCE").release());
+    e->addChildElement (s.plugins.toXml().release());
+    // Inputs can have a correction since 12.11. (old sessions' CORRECTION of inputs stays ignored).
+    if (! s.correction.getProfile().isEmpty())
+        e->createNewChildElement ("FXCORRECTION")->addChildElement (s.correction.getProfile().toXml().release());
+    saveMoreFx (engine, *e, i);
+    return e;
+}
+
+static std::unique_ptr<juce::XmlElement> busXml (const Engine& engine, int b)
+{
+    const auto& bus = engine.buses[(size_t) b];
+    auto e = std::make_unique<juce::XmlElement> ("BUS");
+    e->setAttribute ("index", b);
+    e->setAttribute ("name", bus.name);
+    if (bus.icon.isNotEmpty()) e->setAttribute ("icon", bus.icon);
+    e->addChildElement (bus.output.toXml ("OUTPUT").release());
+    e->addChildElement (bus.plugins.toXml().release());
+    if (! bus.correction.getProfile().isEmpty()) e->addChildElement (bus.correction.getProfile().toXml().release());
+    saveMoreFx (engine, *e, kMaxInputs + b);
+    return e;
+}
+
+//==============================================================================
+// Undo of everything that is not a parameter (30.11.)
+uint64_t Session::stateVersion() const
+{
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h] (uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    for (int ch = 0; ch < kMaxInputs + kMaxBuses; ++ch)
+    {
+        const auto& c = engine.fxOf (ch);
+        const auto& chain = engine.chainFor (ch);
+        mix (chain.getVersion());
+        for (int i = 0; i < chain.size(); ++i)
+            if (auto* sl = chain.getSlot (i); sl->isPlugin())
+                mix ((uint64_t) sl->edits.load (std::memory_order_relaxed) * 2 + (sl->bypassed.load() ? 1 : 0));
+        for (int k = 0; k < kFxInstances; ++k)
+        {
+            mix (c.correctionAt (k).getVersion());
+            mix (c.headphones[(size_t) k].version);
+            mix (c.eqs[(size_t) k].matchData.version);
+        }
+        const bool input = ch < kMaxInputs;
+        const auto& name = input ? engine.inputs[(size_t) ch].name : engine.buses[(size_t) (ch - kMaxInputs)].name;
+        mix ((uint64_t) name.hashCode64());
+        mix (engine.isChannelActive (ch) ? 1 : 2);
+        const auto& io = input ? engine.inputs[(size_t) ch].source : engine.buses[(size_t) (ch - kMaxInputs)].output;
+        mix ((uint64_t) io.toXml ("IO")->toString (juce::XmlElement::TextFormat().singleLine().withoutHeader()).hashCode64());
+        if (! input) mix ((uint64_t) engine.buses[(size_t) (ch - kMaxInputs)].icon.hashCode64());
+    }
+    mix (midi.mapVersion.load());
+    if (hotkeys != nullptr) mix (hotkeys->version.load());
+    mix (scenes.version.load());
+    mix ((uint64_t) engine.recorder.folder.getFullPathName().hashCode64() + (uint64_t) engine.recorder.bitDepth);
+    return h;
+}
+
+std::shared_ptr<juce::XmlElement> Session::stateXml() const
+{
+    auto root = std::make_shared<juce::XmlElement> ("STATE");
+    for (int i = 0; i < kMaxInputs; ++i)
+    {
+        auto e = inputXml (engine, i);
+        e->setAttribute ("active", engine.isInputActive (i));
+        root->addChildElement (e.release());
+    }
+    for (int b = 0; b < kMaxBuses; ++b)
+    {
+        auto e = busXml (engine, b);
+        e->setAttribute ("active", engine.isBusActive (b));
+        root->addChildElement (e.release());
+    }
+    root->addChildElement (midi.toXml().release());
+    if (hotkeys != nullptr) root->addChildElement (hotkeys->toXml().release());
+    root->addChildElement (scenes.toXml().release());
+    auto* rec = root->createNewChildElement ("RECORDER");   // where it records to and in which format
+    rec->setAttribute ("folder", engine.recorder.folder.getFullPathName());
+    rec->setAttribute ("bits", engine.recorder.bitDepth);
+    return root;
+}
+
+namespace
+{
+const juce::XmlElement* childAt (const juce::XmlElement& x, const juce::String& tag, int index)
+{
+    for (auto* e : x.getChildWithTagNameIterator (tag))
+        if (e->getIntAttribute ("index", -1) == index) return e;
+    return nullptr;
+}
+
+bool sameChild (const juce::XmlElement* a, const juce::XmlElement* b, const juce::String& tag)
+{
+    auto* x = a != nullptr ? a->getChildByName (tag) : nullptr;
+    auto* y = b != nullptr ? b->getChildByName (tag) : nullptr;
+    if (x == nullptr || y == nullptr) return x == y;
+    return x->isEquivalentTo (y, false);
+}
+
+/** The effect data of a channel element (corrections, headphone corrections, EQ match) are the same. */
+bool sameFxData (const juce::XmlElement* a, const juce::XmlElement* b)
+{
+    auto list = [] (const juce::XmlElement* x)
+    {
+        std::vector<const juce::XmlElement*> v;
+        if (x != nullptr)
+            for (auto* c : x->getChildIterator())
+                if (c->hasTagName ("FXCORRECTION") || c->hasTagName ("HPCORR") || c->hasTagName ("EQMATCH") || c->hasTagName ("CORRECTION"))
+                    v.push_back (c);
+        return v;
+    };
+    const auto x = list (a), y = list (b);
+    if (x.size() != y.size()) return false;
+    for (size_t i = 0; i < x.size(); ++i)
+        if (! x[i]->isEquivalentTo (y[i], false)) return false;
+    return true;
+}
+} // namespace
+
+juce::String Session::describeChange (const juce::XmlElement& before, const juce::XmlElement& after)
+{
+    juce::StringArray what;
+    for (int ch = 0; ch < kMaxInputs + kMaxBuses; ++ch)
+    {
+        const bool input = ch < kMaxInputs;
+        const int index = input ? ch : ch - kMaxInputs;
+        auto* a = childAt (before, input ? "INPUT" : "BUS", index);
+        auto* b = childAt (after, input ? "INPUT" : "BUS", index);
+        if (a == nullptr || b == nullptr) continue;
+        const auto code = channelCode (ch);
+        const bool wasOn = a->getBoolAttribute ("active"), isOn = b->getBoolAttribute ("active");
+        if (wasOn != isOn) { what.add ((isOn ? "Add " : "Remove ") + code); continue; }
+        if (a->getStringAttribute ("name") != b->getStringAttribute ("name")) what.add ("Rename " + code);
+        if (a->getStringAttribute ("icon") != b->getStringAttribute ("icon")) what.add ("Icon of " + code);
+        if (! sameChild (a, b, input ? "SOURCE" : "OUTPUT")) what.add ((input ? "Source of " : "Output of ") + code);
+        if (! sameChild (a, b, "CHAIN")) what.add ("Effects of " + code);
+        if (! sameFxData (a, b)) what.add ("Correction / EQ match of " + code);
+    }
+    if (! sameChild (&before, &after, "MIDI")) what.add ("MIDI mapping");
+    if (! sameChild (&before, &after, "HOTKEYS")) what.add ("Shortcuts");
+    if (! sameChild (&before, &after, "SCENES")) what.add ("Scenes");
+    if (! sameChild (&before, &after, "RECORDER")) what.add ("Recorder folder / format");
+    if (what.isEmpty()) return {};
+    return what[0] + (what.size() > 1 ? "  (+" + juce::String (what.size() - 1) + " more)" : juce::String());
+}
+
+void Session::restoreState (const juce::XmlElement& target, const juce::XmlElement& current)
+{
+    // Chains first: the plugins of every chain that changes go into one pool, so a plugin moved to another channel
+    // (reorder) is the same instance again.
+    std::map<uint32_t, std::unique_ptr<PluginSlot>> pool;
+    std::vector<std::pair<int, const juce::XmlElement*>> chains;
+    for (int ch = 0; ch < kMaxInputs + kMaxBuses; ++ch)
+    {
+        const bool input = ch < kMaxInputs;
+        const int index = input ? ch : ch - kMaxInputs;
+        auto* t = childAt (target, input ? "INPUT" : "BUS", index);
+        auto* c = childAt (current, input ? "INPUT" : "BUS", index);
+        if (t == nullptr || t->getChildByName ("CHAIN") == nullptr || sameChild (t, c, "CHAIN")) continue;
+        for (auto& slot : engine.chainFor (ch).takeAll())
+            if (slot->isPlugin()) pool[slot->uid] = std::move (slot);
+        chains.push_back ({ ch, t->getChildByName ("CHAIN") });
+    }
+    for (auto& [ch, x] : chains)
+        engine.chainFor (ch).restoreFromXml (*x, engine.pluginHost, pool);
+    for (auto& [uid, slot] : pool)   // plugins the target has not: gone
+    {
+        slot->editorWindow.reset();
+        if (slot->instance != nullptr) slot->instance->releaseResources();
+    }
+    pool.clear();
+
+    bool graph = false;
+    for (int ch = 0; ch < kMaxInputs + kMaxBuses; ++ch)
+    {
+        const bool input = ch < kMaxInputs;
+        const int index = input ? ch : ch - kMaxInputs;
+        auto* t = childAt (target, input ? "INPUT" : "BUS", index);
+        auto* c = childAt (current, input ? "INPUT" : "BUS", index);
+        if (t == nullptr) continue;
+        auto& active = *(input ? engine.inputs[(size_t) index].active : engine.buses[(size_t) index].active);
+        if (const bool want = t->getBoolAttribute ("active"); active.isOn() != want) { active.set (want ? 1.0f : 0.0f); graph = true; }
+        if (input)
+        {
+            auto& s = engine.inputs[(size_t) index];
+            s.name = t->getStringAttribute ("name", s.name);
+            if (! sameChild (t, c, "SOURCE")) { s.source = IoTarget::fromXml (t->getChildByName ("SOURCE")); graph = true; }
+            if (! sameFxData (t, c))
+            {
+                const juce::XmlElement* fc = nullptr;
+                for (auto* x : t->getChildWithTagNameIterator ("FXCORRECTION"))
+                    if (x->getIntAttribute ("instance", 0) == 0) fc = x;
+                engine.setCorrection (ch, CorrectionProfile::fromXml (fc != nullptr ? fc->getChildByName ("CORRECTION") : nullptr));
+                loadMoreFx (engine, *t, ch);
+            }
+        }
+        else
+        {
+            auto& bus = engine.buses[(size_t) index];
+            bus.name = t->getStringAttribute ("name", bus.name);
+            bus.icon = t->getStringAttribute ("icon");
+            if (! sameChild (t, c, "OUTPUT")) { bus.output = IoTarget::fromXml (t->getChildByName ("OUTPUT")); graph = true; }
+            if (! sameFxData (t, c))
+            {
+                engine.setCorrection (ch, CorrectionProfile::fromXml (t->getChildByName ("CORRECTION")));
+                loadMoreFx (engine, *t, ch);
+            }
+        }
+    }
+    if (graph) engine.rebuildGraph();
+
+    if (auto* mx = target.getChildByName ("MIDI"); mx != nullptr && ! sameChild (&target, &current, "MIDI")) midi.fromXml (*mx);
+    if (auto* hk = target.getChildByName ("HOTKEYS"); hk != nullptr && hotkeys != nullptr && ! sameChild (&target, &current, "HOTKEYS")) hotkeys->fromXml (*hk);
+    if (auto* sc = target.getChildByName ("SCENES"); sc != nullptr && ! sameChild (&target, &current, "SCENES")) scenes.fromXml (*sc, false);
+    if (auto* rec = target.getChildByName ("RECORDER"))
+    {
+        const auto folder = rec->getStringAttribute ("folder");
+        engine.recorder.folder = juce::File::isAbsolutePath (folder) ? juce::File (folder) : juce::File();
+        engine.recorder.bitDepth = rec->getIntAttribute ("bits", 24);
+    }
+}
+
 bool Session::save (const juce::File& f) const
 {
     juce::XmlElement root ("HYDRASESSION");
@@ -101,31 +329,8 @@ bool Session::save (const juce::File& f) const
         if (p->persistent && ! p->project && p->get() != p->defaultValue)
             ps->setAttribute (p->id.replaceCharacter ('.', '_'), p->get());
 
-    for (int i = 0; i < kMaxInputs; ++i)
-    {
-        const auto& s = engine.inputs[(size_t) i];
-        auto* e = root.createNewChildElement ("INPUT");
-        e->setAttribute ("index", i);
-        e->setAttribute ("name", s.name);
-        e->addChildElement (s.source.toXml ("SOURCE").release());
-        e->addChildElement (s.plugins.toXml().release());
-        // Inputs can have a correction since 12.11. (old sessions' CORRECTION of inputs stays ignored).
-        if (! s.correction.getProfile().isEmpty())
-            e->createNewChildElement ("FXCORRECTION")->addChildElement (s.correction.getProfile().toXml().release());
-        saveMoreFx (engine, *e, i);
-    }
-    for (int b = 0; b < kMaxBuses; ++b)
-    {
-        const auto& bus = engine.buses[(size_t) b];
-        auto* e = root.createNewChildElement ("BUS");
-        e->setAttribute ("index", b);
-        e->setAttribute ("name", bus.name);
-        if (bus.icon.isNotEmpty()) e->setAttribute ("icon", bus.icon);
-        e->addChildElement (bus.output.toXml ("OUTPUT").release());
-        e->addChildElement (bus.plugins.toXml().release());
-        if (! bus.correction.getProfile().isEmpty()) e->addChildElement (bus.correction.getProfile().toXml().release());
-        saveMoreFx (engine, *e, kMaxInputs + b);
-    }
+    for (int i = 0; i < kMaxInputs; ++i) root.addChildElement (inputXml (engine, i).release());
+    for (int b = 0; b < kMaxBuses; ++b)  root.addChildElement (busXml (engine, b).release());
 
     auto* app = root.createNewChildElement ("APP");
     app->setAttribute ("tray", prefs.trayIcon);

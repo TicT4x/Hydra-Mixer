@@ -316,11 +316,8 @@ public:
         view.setViewedComponent (&panel, false);
         view.setScrollBarsShown (true, false);
         addAndMakeVisible (note);
-        note.setFont (theme::font (12.0f));
-        note.setColour (juce::Label::textColourId, theme::textFaint);
-        note.setJustificationType (juce::Justification::topLeft);
         note.setText ("While this window is open the phone films and sends, also if no app uses Hydra Camera. "
-                      "The settings are kept on the phone, per camera.", juce::dontSendNotification);
+                      "The settings are kept on the phone, per camera.");
         screen.onClickPicture = [this] (float x, float y)
         {
             if (const int id = panel.pointControl(); id >= 0) cam::PhoneCamera::get().setPoint (id, x, y);
@@ -338,13 +335,13 @@ public:
     void resized() override
     {
         auto r = getLocalBounds().reduced (16);
-        status.setBounds (r.removeFromTop (24));
+        auto top = r.removeFromTop (24);
+        note.setBounds (top.removeFromRight (InfoButton::kSize).withSizeKeepingCentre (InfoButton::kSize, InfoButton::kSize));
+        status.setBounds (top.withTrimmedRight (8));
         r.removeFromTop (8);
         auto right = r.removeFromRight (kPanelWidth);
         r.removeFromRight (16);
         screen.setBounds (r);
-        note.setBounds (right.removeFromBottom (44));
-        right.removeFromBottom (6);
         view.setBounds (right);
         panel.setSize (right.getWidth() - view.getScrollBarThickness() - 4, panel.getHeight());
         panel.layout();
@@ -392,7 +389,8 @@ private:
 
     UiContext& ctx;
     Screen screen;
-    juce::Label status, note;
+    juce::Label status;
+    InfoButton note;
     juce::Viewport view;
     Panel panel;
     uint32_t version = ~0u;

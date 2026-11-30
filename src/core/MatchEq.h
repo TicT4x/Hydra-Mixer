@@ -46,8 +46,21 @@ public:
         low end of the voice's range); 0 if fewer than 1 s of them were voiced. */
     double pitchHz (double fraction = 0.5) const;
 
+    /** How the recording behaves over time (Studio Voice adapts its gate, compression and saturation to it, 30.11.,
+        like Ozone's Assistant listening to a piece of audio): the pauses (noise floor), the speech (its mean level, the
+        spread of its loud and quiet parts) and how far its peaks stand out of it. valid = false with too little speech. */
+    struct Dynamics
+    {
+        float noiseDb = -120.0f;   // the quietest 10 % of the frames
+        float speechDb = -120.0f;  // mean power of the speech frames
+        float rangeDb = 0.0f;      // their 90th minus 10th percentile level
+        float crestDb = 0.0f;      // median of peak over RMS of a speech frame
+        bool valid = false;
+    };
+    Dynamics dynamics() const;
+
 private:
-    struct Frame { float levelDb; Curve db; float f0 = 0.0f; };   // f0 0 = not voiced
+    struct Frame { float levelDb; Curve db; float f0 = 0.0f; float peakDb = -120.0f; };   // f0 0 = not voiced
     float framePitch (const float* x) const;   // kSize samples -> Hz or 0
     double sr = 48000.0;
     std::vector<float> pending, window, fftData;

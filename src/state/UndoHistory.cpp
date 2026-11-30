@@ -31,11 +31,37 @@ void UndoHistory::clear()
     redoStack.clear();
     pending.clear();
     resync();
+    resyncState();
+}
+
+void UndoHistory::setStateSource (StateSource s)
+{
+    source = std::move (s);
+    resyncState();
+}
+
+void UndoHistory::resyncState()
+{
+    stateDirty = false;
+    if (! source.capture) { lastState.reset(); return; }
+    lastStateVersion = source.version();
+    lastState = source.capture();
+}
+
+void UndoHistory::restoreState (const std::shared_ptr<juce::XmlElement>& to)
+{
+    if (to == nullptr || ! source.restore) return;
+    // A change not committed yet is part of what is current: take it first, so restore compares with the truth.
+    if (stateDirty || source.version() != lastStateVersion) lastState = source.capture();
+    if (lastState != nullptr) source.restore (*to, *lastState);
+    resyncState();
+    if (onStateRestored) onStateRestored();
 }
 
 void UndoHistory::forget (const std::vector<Param*>& params)
 {
-    // Edits made before the removal stay their own steps.
+    // Edits made before the removal stay their own steps. (Since 30.11. removing a channel is undoable itself: its
+    // reset values belong to that step, see MainComponent. Kept for callers that drop values for good.)
     scan();
     commitPending();
 
@@ -56,6 +82,14 @@ void UndoHistory::forget (const std::vector<Param*>& params)
 
 void UndoHistory::scan()
 {
+    // The mixer's state (not parameters) changed: part of the open step.
+    if (source.version)
+        if (const auto v = source.version(); v != lastStateVersion)
+        {
+            lastStateVersion = v;
+            stateDirty = true;
+            lastChange = juce::Time::getMillisecondCounterHiRes();
+        }
     // Nothing changed anywhere since the last pass: nothing to look at.
     const auto count = Param::changeCount();
     if (scannedValid && count == scannedAt) return;
@@ -69,6 +103,7 @@ void UndoHistory::scan()
         versions[i] = v;
         const float value = tracked[i]->get();
         if (value == values[i]) continue;
+        if (tracked[i]->driven) { values[i] = value; continue; }   // turned by Studio Voice: its offset is the undo step
 
         if (! tracked[i]->isExternalChange()) // MIDI moves are not undo steps
         {
@@ -84,12 +119,23 @@ void UndoHistory::scan()
 
 void UndoHistory::commitPending()
 {
-    if (pending.empty()) return;
+    if (pending.empty() && ! stateDirty) return;
     Step step;
     for (auto& [i, before] : pending)
         if (before != values[i])            // a value that went back to where it was is no change
             step.changes.push_back ({ i, before, values[i] });
     pending.clear();
+    if (stateDirty && source.capture)
+    {
+        stateDirty = false;
+        auto now = source.capture();
+        if (lastState != nullptr && now != nullptr && ! now->isEquivalentTo (lastState.get(), false))
+        {
+            step.stateBefore = lastState;
+            step.stateAfter = now;
+        }
+        lastState = now;
+    }
     if (step.empty()) return;
 
     undoStack.push_back (std::move (step));
@@ -101,7 +147,7 @@ void UndoHistory::timerCallback()
 {
     scan();
     // Keep the step open while a mouse button is held (dragging a fader or an EQ point).
-    if (! pending.empty()
+    if ((! pending.empty() || stateDirty)
         && juce::Time::getMillisecondCounterHiRes() - lastChange > 400.0
         && ! juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown())
         commitPending();
@@ -117,6 +163,7 @@ void UndoHistory::addEdit (Edit e)
 {
     scan();
     pending.clear();   // what the edit changed itself
+    resyncState();     // its state too: the edit undoes itself
     Step step;
     step.edit = std::make_shared<Edit> (std::move (e));
     undoStack.push_back (std::move (step));
@@ -131,14 +178,26 @@ void UndoHistory::apply (const Step& step, bool useBefore)
         if (auto& f = useBefore ? step.edit->undo : step.edit->redo) f();
         scan();            // the values the edit set are its own, not a new step
         pending.clear();
+        resyncState();
+        if (onStateRestored) onStateRestored();
         return;
     }
+    // The state first (it brings channels and effects back), then the values.
+    restoreState (useBefore ? step.stateBefore : step.stateAfter);
     for (auto& c : step.changes)
     {
         auto& p = *tracked[c.index];
         p.set (useBefore ? c.before : c.after);
         values[c.index] = p.get();
         versions[c.index] = p.getVersion(); // our own change: do not record it as a new step
+    }
+    if (step.stateBefore != nullptr)
+    {
+        // Restoring the state set values itself (rack switches, reset effects): they are this step, not a new one.
+        scan();
+        pending.clear();
+        stateDirty = false;
+        if (source.version) lastStateVersion = source.version();
     }
 }
 
@@ -171,6 +230,11 @@ juce::String UndoHistory::redo()
 juce::String UndoHistory::describe (const Step& step) const
 {
     if (step.edit != nullptr) return step.edit->name;
+    if (step.stateBefore != nullptr && step.stateAfter != nullptr)
+    {
+        const auto what = source.describe ? source.describe (*step.stateBefore, *step.stateAfter) : juce::String();
+        return what.isNotEmpty() ? what : juce::String ("Change");
+    }
     const auto& changes = step.changes;
     if (changes.empty()) return {};
     const auto& first = *tracked[changes.front().index];

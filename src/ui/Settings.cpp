@@ -1957,7 +1957,9 @@ public:
                     "(Tools > Sync Delay).\n\n"
                     "Beta: not tested with every app and phone yet. Needs Windows 11. No driver: Windows itself offers the camera; it only has to be set up once with "
                     "administrator rights.");
-        addHeading (phoneH, "On the phone");
+        addHeading (phoneH, "On the phone", "In the Hydra Link app (Audio page) switch on the Camera tile. Hold the phone as you like: "
+                    "Hydra turns the picture upright and fits it into the format the app chose. Camera controls: "
+                    "choose the camera, zoom, exposure, focus, white balance and modes from here.");
         addAndMakeVisible (enabled);
         enabled.setButtonText ("Offer \"Hydra Camera\" to apps (beta; picture from the Hydra Link app)");
         enabled.setToggleState (prefs().cameraEnabled, juce::dontSendNotification);
@@ -1967,10 +1969,7 @@ public:
             if (prefs().cameraEnabled) prefs().netEnabled = true;   // the picture comes over Hydra Link
             changed();
         };
-        for (auto* l : { &status, &phoneHint }) { addAndMakeVisible (l); styleLabel (*l, false); l->setJustificationType (juce::Justification::topLeft); }
-        phoneHint.setText ("In the Hydra Link app (Audio page) switch on the Camera tile. Hold the phone as you like: "
-                           "Hydra turns the picture upright and fits it into the format the app chose. Camera controls: "
-                           "choose the camera, zoom, exposure, focus, white balance and modes from here.", juce::dontSendNotification);
+        addAndMakeVisible (status); styleLabel (status, false); status.setJustificationType (juce::Justification::topLeft);
         addAndMakeVisible (phoneL);
         styleLabel (phoneL);
         addAndMakeVisible (phone);
@@ -2021,7 +2020,6 @@ public:
         r.removeFromTop (8);
         labelled (r, phoneL, phone, 260);
         section (r, phoneH);
-        phoneHint.setBounds (r.removeFromTop (58).withWidth (juce::jmin (kMaxWidth, r.getWidth())));
         {
             auto line = r.removeFromTop (28);
             controls.setBounds (line.getX() + juce::jmin (kMaxWidth, line.getWidth()) - 190, line.getY() + 1, 190, 26);
@@ -2141,7 +2139,7 @@ private:
     UiContext& ctx;
     Heading camH, phoneH;
     juce::ToggleButton enabled, preview;
-    juce::Label status, phoneHint, phoneL { {}, "Phone" };
+    juce::Label status, phoneL { {}, "Phone" };
     juce::ComboBox phone;
     juce::TextButton setup, remove, controls;
     juce::StringArray phoneItems;

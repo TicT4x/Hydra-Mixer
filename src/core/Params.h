@@ -27,6 +27,10 @@ public:
     /** Belongs to a recorder project (recorder track settings): saved in the project file, not in the session or
         in scenes. Undo and copy / paste treat it like any other setting. */
     bool project = false;
+    /** Set by the Engine while something else turns this parameter all the time (a block of a Studio Voice rack:
+        Engine::updateVoiceRacks). Its moves are no undo steps and not in scenes; what the user changes is kept as
+        an offset of the one who turns it. Message thread. */
+    bool driven = false;
 
     float get() const noexcept            { return value.load (std::memory_order_relaxed); }
     bool isOn() const noexcept            { return get() >= 0.5f; }
@@ -53,6 +57,21 @@ public:
         }
     }
 
+    /** Engine: a driven parameter follows what drives it. Like a MIDI move (no undo step), and without bumping
+        changeCount: it moves all the time, the passes over all parameters must not wake for it. */
+    void setDriven (float v) noexcept
+    {
+        if (! std::isfinite (v)) return;
+        v = juce::jlimit (range.start, range.end, v);
+        if (type == ParamType::Toggle) v = v >= 0.5f ? 1.0f : 0.0f;
+        else if (! choices.isEmpty()) v = (float) juce::roundToInt (v);
+        if (value.exchange (v, std::memory_order_relaxed) != v)
+        {
+            externalVersion.store (version.load (std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            version.fetch_add (1, std::memory_order_release);
+        }
+    }
+
     /** Bumped by every change of any parameter. Passes over all parameters (undo, autosave) skip themselves while it
         stands still: with ~38,000 parameters each pass touches a few MB that are not in the cache. */
     static uint32_t changeCount() noexcept { return anyChange.load (std::memory_order_acquire); }
@@ -71,9 +90,15 @@ public:
         const auto v = get();
         if (! choices.isEmpty())
             return choices[juce::jlimit (0, choices.size() - 1, juce::roundToInt (v))];
+        return format (v, unit, range.start);
+    }
+
+    /** A value as text in a unit (" dB", " ms", " Hz" ...) like toText; rangeStart: a dB value at it is "-inf". */
+    static juce::String format (float v, const juce::String& unit, float rangeStart = 0.0f)
+    {
         if (unit == " ms" && v >= 1000.0f)
             return juce::String (v / 1000.0f, 2) + " s";
-        if (unit == " dB" && v <= range.start + 0.001f && range.start <= -60.0f)
+        if (unit == " dB" && v <= rangeStart + 0.001f && rangeStart <= -60.0f)
             return "-inf dB";
 
         if (unit == " st")   // semitones: whole steps with a sign

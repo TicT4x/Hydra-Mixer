@@ -477,6 +477,7 @@ Section* buildReverbUnit (BuiltUnit& u, UiContext& ctx, int channel, int k, juce
 Section* buildDeEsserUnit (BuiltUnit& u, UiContext& ctx, int channel, int k, juce::Colour colour, const juce::String& title);
 Section* buildSidechainUnit (BuiltUnit& u, UiContext& ctx, int channel, int k, juce::Colour colour, const juce::String& title);
 
+
 /** Import / export / clear of one EQ (instance k) of a channel. FxBlocks.cpp. */
 void showEqMenu (UiContext& ctx, int channel, int k, juce::Component& target);
 

@@ -1157,8 +1157,7 @@ void PoolList::paint (juce::Graphics& g)
     {
         g.setColour (theme::textDim);
         g.setFont (theme::font (13.0f));
-        g.drawFittedText ("No corrections yet.\n\nEvery correction made from a measurement is kept here, for Hydra Mixer and the "
-                          "Room Correction plugin.", emptyArea, juce::Justification::centredTop, 6);
+        g.drawFittedText ("No corrections yet", emptyArea, juce::Justification::centredTop, 1);
     }
 }
 
@@ -1857,10 +1856,7 @@ void AnalysisPage::paint (juce::Graphics& g)
         g.setColour (theme::text);
         g.setFont (theme::font (14.5f, true));
         g.drawText ("Room resonances", r.removeFromTop (22), juce::Justification::centredLeft);
-        g.setColour (theme::textDim);
-        g.setFont (theme::font (12.0f));
-        g.drawFittedText ("Bass notes the room makes louder. The bar shows how long each keeps ringing.", r.removeFromTop (34), juce::Justification::topLeft, 2);
-        r.removeFromTop (6);
+        r.removeFromTop (4);
         const auto& res = m->analysis.resonances;
         if (! m->analysed || res.empty())
         {

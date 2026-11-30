@@ -62,7 +62,7 @@ public:
     void resized() override;
     void visibilityChanged() override;
     std::function<void (const juce::String&)> onMessage;
-    static constexpr int kWidth = 260;
+    static constexpr int kWidth = 280;
 
     struct Entry;
     class Row;

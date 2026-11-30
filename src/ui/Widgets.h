@@ -41,6 +41,9 @@ struct UiContext
     int selected = 0;
     std::function<void (int)> select;
 
+    /** Adds entries for a parameter to its right-click menu (effect racks: "Map to macro", ui/FxRack.cpp). */
+    std::function<void (Param&, juce::PopupMenu&)> paramMenu;
+
     /** Waits for the next key press and assigns it as keyboard shortcut to the parameter. */
     std::function<void (Param&)> armHotkey;
 
@@ -133,6 +136,9 @@ public:
     void mouseDoubleClick (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
+    /** Entries of this control added to its right-click menu (a rack's macro: what it turns). */
+    std::function<void (juce::PopupMenu&)> extraMenu;
+
     /** Tooltip made when it is shown (names that change, icons::routeTip); the keyboard shortcut is appended. */
     std::function<juce::String()> tooltipText;
     juce::String getTooltip() override;
@@ -152,6 +158,9 @@ protected:
     /** Shows an inline text field over area to type a value (Enter = apply, Esc = cancel). */
     void editValueAsText (juce::Rectangle<int> area);
     bool isEditingText() const noexcept { return valueEditor != nullptr; }
+    /** Text the value editor starts with, and what typing it does (default: the parameter's value). */
+    virtual juce::String textForEditing() const;
+    virtual void applyTypedText (const juce::String& text) { setParamFromText (param, text); }
     float midiMin = 0.0f, midiMax = 1.0f; // calibrated MIDI range (normalised)
     UiContext& ctx;
 
@@ -216,7 +225,26 @@ public:
         Repaints only when the value changed visibly. */
     void setGlow (float v);
 
+    /** The knob shows a live value instead of its parameter, which is an offset on it (Studio Voice with its effects
+        shown, 30.11.: the stages move with AMOUNT, turning one of them adds an offset). Dragging and typing set the
+        offset so that the shown value goes where the mouse / the text says; double-click = offset 0. */
+    struct Live
+    {
+        juce::NormalisableRange<float> range;   // of the shown value
+        juce::String unit;
+        bool octaves = false;                   // the parameter is in octaves: shown = base x 2^offset (else base + offset)
+        std::function<float()> value;           // the value now, offset included
+    };
+    void setLive (Live l) { live = std::move (l); shownLive = std::numeric_limits<float>::lowest(); repaint(); }
+    void pollParams() override;
+
 private:
+    juce::String textForEditing() const override;
+    void applyTypedText (const juce::String&) override;
+    bool isLive() const { return live.value != nullptr; }
+    float liveValue() const { return live.value(); }
+    /** Offset that makes the shown value v (from the value now and the offset now). */
+    float offsetFor (float v) const;
     void press (const juce::MouseEvent&) override;
     void drag (const juce::MouseEvent&) override;
     void release (const juce::MouseEvent&) override { dragging = false; repaint(); }
@@ -227,6 +255,9 @@ private:
     float glow = -1.0f;
     float dragStartNorm = 0;
     bool hover = false, dragging = false;
+    Live live;
+    float shownLive = 0.0f;                    // live value last drawn
+    float dragStartLive = 0.0f, dragStartOffset = 0.0f;
 };
 
 //==============================================================================

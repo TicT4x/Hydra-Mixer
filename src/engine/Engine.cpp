@@ -207,6 +207,8 @@ Engine::Engine()
 
     calibrateCycles();
     startTimerHz (10);
+    macroTimer.tick = [this] { updateRackMacros(); updateVoiceRacks(); };
+    macroTimer.startTimerHz (50);
 }
 
 void Engine::calibrateCycles()
@@ -223,6 +225,7 @@ void Engine::calibrateCycles()
 Engine::~Engine()
 {
     stopTimer();
+    macroTimer.stopTimer();
     for (auto& s : inputs)
         if (s.midiDevice.isNotEmpty()) { midiHub->removeListener (s.midiDevice, &s.midiQueue); s.midiDevice.clear(); }
     closeMaster();
@@ -474,6 +477,54 @@ void Engine::createFxParams (ChannelFx& c, const juce::String& p, const juce::St
         for (int b = 0; b < match::kBands; ++b)
             v.mic[(size_t) b] = &params.add (vp + "mic" + juce::String (b + 1), n + "Studio Voice Mic " + juce::String (juce::roundToInt (match::bandFreq (b))) + " Hz",
                                              ParamType::Continuous, linRange (-60, 40, 0.01f), 0.0f, " dB");
+        v.noise  = &params.add (vp + "noise", n + "Studio Voice Mic Noise", ParamType::Continuous, linRange (-120, 0, 0.01f), -70.0f, " dB");
+        v.speech = &params.add (vp + "speech", n + "Studio Voice Mic Speech Level", ParamType::Continuous, linRange (-120, 0, 0.01f), -24.0f, " dB");
+        v.range  = &params.add (vp + "range", n + "Studio Voice Mic Dynamics", ParamType::Continuous, linRange (0, 60, 0.01f), 10.0f, " dB");
+        v.crest  = &params.add (vp + "crest", n + "Studio Voice Mic Peaks", ParamType::Continuous, linRange (0, 40, 0.01f), 15.0f, " dB");
+        v.rumble = &params.add (vp + "rumble", n + "Studio Voice Mic Rumble", ParamType::Continuous, linRange (0, 40, 0.01f), 0.0f, " dB");
+        v.noisePeak = &params.add (vp + "npeak", n + "Studio Voice Mic Noise Peaks", ParamType::Continuous, linRange (-120, 0, 0.01f), -120.0f, " dB");
+        // Its effects shown in the chain and the user's offsets on them ("in1.voice.o.comp.thr" ...).
+        v.showFx = &params.addToggle (vp + "show", n + "Studio Voice Show Effects");
+        const auto op = vp + "o.", on = n + "Studio Voice Offset ";
+        auto off = [&] (const juce::String& id, const juce::String& name, float range, const juce::String& unit)
+        {
+            return &params.add (op + id, on + name, ParamType::Continuous, linRange (-range, range, 0.01f), 0.0f, unit);
+        };
+        auto& o = v.off;
+        o.hpf = off ("eq.hpf", "EQ High Pass (oct)", 4.0f, " oct");
+        for (int b = 0; b < dsp::VoiceOffsets::kBands; ++b)
+        {
+            const auto bi = "eq.b" + juce::String (b + 1) + ".", bn = "EQ Band " + juce::String (b + 1) + " ";
+            o.gain[(size_t) b] = off (bi + "gain", bn + "Gain", 24.0f, " dB");
+            o.freq[(size_t) b] = off (bi + "freq", bn + "Freq (oct)", 4.0f, " oct");
+            o.q[(size_t) b]    = off (bi + "q", bn + "Q (oct)", 4.0f, " oct");
+        }
+        o.gateThr      = off ("gate.thr", "Gate Threshold", 60.0f, " dB");
+        o.gateRange    = off ("gate.range", "Gate Range", 60.0f, " dB");
+        o.gateRelease  = off ("gate.release", "Gate Release (oct)", 6.0f, " oct");
+        o.compInput    = off ("comp.input", "Comp Input", 36.0f, " dB");
+        o.compThr      = off ("comp.thr", "Comp Threshold", 60.0f, " dB");
+        o.compRatio    = off ("comp.ratio", "Comp Ratio", 19.0f, ":1");
+        o.compAttack   = off ("comp.attack", "Comp Attack (oct)", 8.0f, " oct");
+        o.compRelease  = off ("comp.release", "Comp Release (oct)", 8.0f, " oct");
+        o.compMakeup   = off ("comp.makeup", "Comp Makeup", 36.0f, " dB");
+        o.comp2Thr     = off ("comp2.thr", "Comp 2 Threshold", 60.0f, " dB");
+        o.comp2Ratio   = off ("comp2.ratio", "Comp 2 Ratio", 19.0f, ":1");
+        o.comp2Attack  = off ("comp2.attack", "Comp 2 Attack (oct)", 8.0f, " oct");
+        o.comp2Release = off ("comp2.release", "Comp 2 Release (oct)", 8.0f, " oct");
+        o.satDrive     = off ("sat.drive", "Saturation Drive", 24.0f, " dB");
+        o.satWarmth    = off ("sat.warmth", "Saturation Warmth", 100.0f, " %");
+        o.satMix       = off ("sat.mix", "Saturation Mix", 100.0f, " %");
+        o.ceiling      = off ("lim.ceiling", "Limiter Ceiling", 30.0f, " dB");
+    }
+    for (int r = 0; r < kRacks; ++r)
+    {
+        // Effect racks: "in1.rack1.on", "in1.rack1.m1" .. "m8" (0..100 %).
+        const auto rp = p + "rack" + juce::String (r + 1) + ".", rn = n + "Rack " + juce::String (r + 1) + " ";
+        c.plugins.rackOn[(size_t) r] = &params.addToggle (rp + "on", rn + "On", true);
+        for (int m = 0; m < kMacros; ++m)
+            c.plugins.rackMacro[(size_t) r][(size_t) m] = &params.add (rp + "m" + juce::String (m + 1), rn + "Macro " + juce::String (m + 1),
+                                                                    ParamType::Continuous, linRange (0, 100, 0.1f), 0.0f, " %");
     }
     c.fxBypass = &params.addToggle (p + "fx.bypass", n + "FX Bypass");
     c.fxPost   = &params.addToggle (p + "fx.post", n + "FX Post-Fader");
@@ -765,6 +816,7 @@ bool Engine::reorderChannels (Group group, const std::vector<int>& order)
         std::array<juce::String, kMaxInputs> names;
         std::array<IoTarget, kMaxInputs> sources;
         std::array<std::vector<std::unique_ptr<PluginSlot>>, kMaxInputs> chains;
+        std::array<std::array<RackInfo, kRacks>, kMaxInputs> rackInfos;   // names and looks of the racks (the rest are parameters)
         std::array<std::array<CorrectionProfile, kFxInstances>, kMaxInputs> corrections;
         std::array<std::array<std::unique_ptr<juce::XmlElement>, kFxInstances>, kMaxInputs> headphones, eqMatches;
         for (int i : used)
@@ -778,6 +830,7 @@ bool Engine::reorderChannels (Group group, const std::vector<int>& order)
             names[(size_t) i] = inputs[(size_t) i].name;
             sources[(size_t) i] = inputs[(size_t) i].source;
             chains[(size_t) i] = inputs[(size_t) i].plugins.takeAll();
+            rackInfos[(size_t) i] = inputs[(size_t) i].plugins.racks;
         }
         for (int i : used)
         {
@@ -785,6 +838,7 @@ bool Engine::reorderChannels (Group group, const std::vector<int>& order)
             to.name = names[(size_t) i];
             to.source = sources[(size_t) i];
             to.plugins.putAll (std::move (chains[(size_t) i]));
+            to.plugins.racks = rackInfos[(size_t) i];
             for (int k = 0; k < kFxInstances; ++k)
             {
                 setCorrection (dest[(size_t) i], corrections[(size_t) i][(size_t) k], k);
@@ -798,6 +852,7 @@ bool Engine::reorderChannels (Group group, const std::vector<int>& order)
         std::array<juce::String, kMaxBuses> names, icons;
         std::array<IoTarget, kMaxBuses> outputs;
         std::array<std::vector<std::unique_ptr<PluginSlot>>, kMaxBuses> chains;
+        std::array<std::array<RackInfo, kRacks>, kMaxBuses> rackInfos;
         std::array<std::array<CorrectionProfile, kFxInstances>, kMaxBuses> corrections;
         std::array<std::array<std::unique_ptr<juce::XmlElement>, kFxInstances>, kMaxBuses> headphones, eqMatches;
         for (int b : used)
@@ -812,6 +867,7 @@ bool Engine::reorderChannels (Group group, const std::vector<int>& order)
             icons[(size_t) b] = buses[(size_t) b].icon;
             outputs[(size_t) b] = buses[(size_t) b].output;
             chains[(size_t) b] = buses[(size_t) b].plugins.takeAll();
+            rackInfos[(size_t) b] = buses[(size_t) b].plugins.racks;
         }
         for (int b : used)
         {
@@ -820,6 +876,7 @@ bool Engine::reorderChannels (Group group, const std::vector<int>& order)
             to.icon = icons[(size_t) b];
             to.output = outputs[(size_t) b];
             to.plugins.putAll (std::move (chains[(size_t) b]));
+            to.plugins.racks = rackInfos[(size_t) b];
             for (int k = 0; k < kFxInstances; ++k)
             {
                 setCorrection (kMaxInputs + dest[(size_t) b], corrections[(size_t) b][(size_t) k], k);
@@ -1529,6 +1586,47 @@ void Engine::removeBuiltin (int ch, Fx f, int k)
     if (f == Fx::stems) releaseStems (fxOf (ch));
 }
 
+std::vector<Param*> VoiceFx::Offsets::all() const
+{
+    std::vector<Param*> v { hpf };
+    for (size_t b = 0; b < gain.size(); ++b) { v.push_back (gain[b]); v.push_back (freq[b]); v.push_back (q[b]); }
+    for (auto* p : { gateThr, gateRange, gateRelease, compInput, compThr, compRatio, compAttack, compRelease, compMakeup,
+                     comp2Thr, comp2Ratio, comp2Attack, comp2Release, satDrive, satWarmth, satMix, ceiling })
+        v.push_back (p);
+    return v;
+}
+
+dsp::VoiceOffsets VoiceFx::offsets() const noexcept
+{
+    dsp::VoiceOffsets o;
+    if (off.hpf == nullptr) return o;
+    o.hpfOct = off.hpf->get();
+    for (size_t b = 0; b < off.gain.size(); ++b)
+    {
+        o.gainDb[b] = off.gain[b]->get();
+        o.freqOct[b] = off.freq[b]->get();
+        o.qOct[b] = off.q[b]->get();
+    }
+    o.gateThrDb = off.gateThr->get();
+    o.gateRangeDb = off.gateRange->get();
+    o.gateReleaseOct = off.gateRelease->get();
+    o.compInputDb = off.compInput->get();
+    o.compThrDb = off.compThr->get();
+    o.compRatio = off.compRatio->get();
+    o.compAttackOct = off.compAttack->get();
+    o.compReleaseOct = off.compRelease->get();
+    o.compMakeupDb = off.compMakeup->get();
+    o.comp2ThrDb = off.comp2Thr->get();
+    o.comp2Ratio = off.comp2Ratio->get();
+    o.comp2AttackOct = off.comp2Attack->get();
+    o.comp2ReleaseOct = off.comp2Release->get();
+    o.satDriveDb = off.satDrive->get();
+    o.satWarmth = off.satWarmth->get() * 0.01f;
+    o.satMix = off.satMix->get() * 0.01f;
+    o.ceilingDb = off.ceiling->get();
+    return o;
+}
+
 juce::String Engine::convertVoice (int ch, int k)
 {
     if (! isFxChannel (ch) || ! juce::isPositiveAndBelow (k, kFxInstances)) return "No Studio Voice here";
@@ -1537,9 +1635,18 @@ juce::String Engine::convertVoice (int ch, int k)
     const int at = chain.indexOf (Fx::voice, k);
     if (at < 0) return "Studio Voice is not in the chain";
     auto& v = c.voices[(size_t) k];
+    if (v.live.load() && v.rack >= 0)
+    {
+        // Its blocks are real already: they stay with what they run now, without Studio Voice and its rack.
+        const int r = v.rack;
+        releaseVoiceRack (ch, v);
+        removeBuiltin (ch, Fx::voice, k);
+        chain.ungroup (r);
+        return {};
+    }
     const bool wasOn = v.on->isOn();
     const float t = v.amountNorm();
-    const auto d = v.dsp.current (v.profileIndex(), t);
+    const auto d = v.currentDesign();   // with the user's offsets
 
     // The stages that change something at this amount, in the order Studio Voice runs them
     // (which: 0 = the first compressor, 1 = the second).
@@ -1636,6 +1743,469 @@ juce::String Engine::convertVoice (int ch, int k)
     return {};
 }
 
+
+//==============================================================================
+// Studio Voice as a rack of real blocks (30.11.)
+namespace
+{
+/** Which blocks of a Studio Voice rack are its stages (instances, -1 = none): the first EQ, gate, compressor,
+    saturation and limiter after it, the second compressor = the peak stage. */
+struct VoiceRoles
+{
+    int eq = -1, gate = -1, comp = -1, comp2 = -1, sat = -1, lim = -1;
+    uint64_t key() const noexcept
+    {
+        uint64_t k = 0;
+        for (int v : { eq, gate, comp, comp2, sat, lim }) k = k * 8 + (uint64_t) (v + 1);
+        return k + 1;
+    }
+};
+
+VoiceRoles voiceRoles (const PluginChain& chain, int rack)
+{
+    VoiceRoles ro;
+    const auto range = chain.rackRange (rack);
+    for (int i = range.getStart() + 1; range.getStart() >= 0 && i <= range.getEnd(); ++i)
+    {
+        auto* s = chain.getSlot (i);
+        if (s->isPlugin()) continue;
+        const int k = s->fxInstance;
+        switch (s->builtin)
+        {
+            case Fx::eq:         if (ro.eq < 0) ro.eq = k; break;
+            case Fx::gate:       if (ro.gate < 0) ro.gate = k; break;
+            case Fx::comp:       if (ro.comp < 0) ro.comp = k; else if (ro.comp2 < 0) ro.comp2 = k; break;
+            case Fx::saturation: if (ro.sat < 0) ro.sat = k; break;
+            case Fx::limiter:    if (ro.lim < 0) ro.lim = k; break;
+            default: break;
+        }
+    }
+    return ro;
+}
+
+bool nearlyEqual (float a, float b) noexcept { return std::abs (a - b) <= 1.0e-5f * juce::jmax (1.0f, std::abs (a)); }
+} // namespace
+
+bool Engine::makeVoiceRack (int ch)
+{
+    auto& chain = chainFor (ch);
+    auto& v = fxOf (ch).voices[0];
+    const int at = chain.indexOf (Fx::voice, 0);
+    if (at < 0 || chain.freeRack() < 0) return false;
+    const auto d = v.currentDesign();
+    std::vector<Fx> stages { Fx::eq, Fx::gate, Fx::comp };
+    if (d.comp2On) stages.push_back (Fx::comp);
+    stages.push_back (Fx::saturation);
+    stages.push_back (Fx::limiter);
+    for (auto f : stages)
+    {
+        int freeCount = 0, need = 0;
+        for (int i = 0; i < maxInstances (f); ++i) if (! chain.hasBuiltin (f, i)) ++freeCount;
+        for (auto g : stages) if (g == f) ++need;
+        if (freeCount < need) return false;
+    }
+    std::vector<int> slots { at };
+    int index = at + 1;
+    for (auto f : stages)
+        if (addBuiltin (ch, f, index) >= 0) slots.push_back (index++);
+    const int r = chain.groupIntoRack (slots, "Studio Voice");
+    if (r < 0) return false;
+    chain.racks[(size_t) r].showMacros = false;
+    chain.racks[(size_t) r].folded = ! v.showFx->isOn();
+    v.structProfile = v.profileIndex();
+    return true;
+}
+
+void Engine::releaseVoiceRack (int ch, VoiceFx& v)
+{
+    for (auto& d : v.driven) d.p->driven = false;
+    v.driven.clear();
+    if (v.rack >= 0) chainFor (ch).rackHold[(size_t) v.rack].store (false, std::memory_order_relaxed);
+    v.rack = -1;
+    v.rolesKey = v.structKey = 0;
+    v.measureEq.store (-1, std::memory_order_relaxed);
+    v.live.store (false, std::memory_order_release);
+}
+
+void Engine::bindVoiceStages (int ch, VoiceFx& v)
+{
+    for (auto& d : v.driven) d.p->driven = false;
+    v.driven.clear();
+    const auto ro = voiceRoles (chainFor (ch), v.rack);
+    auto& c = fxOf (ch);
+    using VD = dsp::VoiceDesign;
+    auto add = [&v] (Param* p, Param* off, bool octaves, std::function<float (const VD&)> value)
+    {
+        p->driven = true;
+        v.driven.push_back ({ p, off, octaves, std::move (value) });
+    };
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    if (ro.eq >= 0)
+    {
+        auto& eq = c.eqs[(size_t) ro.eq];
+        add (eq.freq[0], v.off.hpf, true, [] (const VD& d) { return d.bands[0].freq; });
+        for (int b = 1; b < VD::kBands; ++b)
+        {
+            const auto i = (size_t) (b - 1);
+            add (eq.gain[(size_t) b], v.off.gain[i], false, [b, nan] (const VD& d) { return b < d.numBands ? d.bands[(size_t) b].gainDb : nan; });
+            add (eq.freq[(size_t) b], v.off.freq[i], true, [b, nan] (const VD& d) { return b < d.numBands ? d.bands[(size_t) b].freq : nan; });
+            add (eq.q[(size_t) b], v.off.q[i], true, [b, nan] (const VD& d) { return b < d.numBands ? d.bands[(size_t) b].q : nan; });
+        }
+    }
+    if (ro.gate >= 0)
+    {
+        auto& g = c.gates[(size_t) ro.gate];
+        add (g.thr, v.off.gateThr, false, [] (const VD& d) { return d.gate.thresholdDb; });
+        add (g.range, v.off.gateRange, false, [] (const VD& d) { return d.gate.rangeDb; });
+        add (g.release, v.off.gateRelease, true, [] (const VD& d) { return d.gate.releaseMs; });
+    }
+    if (ro.comp >= 0)
+    {
+        auto& cp = c.comps[(size_t) ro.comp];
+        add (cp.input, v.off.compInput, false, [] (const VD& d) { return d.comp.inputDb; });
+        add (cp.thr, v.off.compThr, false, [] (const VD& d) { return d.comp.thresholdDb; });
+        add (cp.ratio, v.off.compRatio, false, [] (const VD& d) { return d.comp.ratio; });
+        add (cp.attack, v.off.compAttack, true, [] (const VD& d) { return d.comp.attackMs; });
+        add (cp.release, v.off.compRelease, true, [] (const VD& d) { return d.comp.releaseMs; });
+        add (cp.makeup, v.off.compMakeup, false, [] (const VD& d) { return d.comp.makeupDb; });
+    }
+    if (ro.comp2 >= 0)
+    {
+        auto& cp = c.comps[(size_t) ro.comp2];
+        add (cp.thr, v.off.comp2Thr, false, [] (const VD& d) { return d.comp2.thresholdDb; });
+        add (cp.ratio, v.off.comp2Ratio, false, [] (const VD& d) { return d.comp2.ratio; });
+        add (cp.attack, v.off.comp2Attack, true, [] (const VD& d) { return d.comp2.attackMs; });
+        add (cp.release, v.off.comp2Release, true, [] (const VD& d) { return d.comp2.releaseMs; });
+    }
+    if (ro.sat >= 0)
+    {
+        auto& sa = c.saturations[(size_t) ro.sat];
+        add (sa.drive, v.off.satDrive, false, [] (const VD& d) { return d.sat.driveDb; });
+        add (sa.warmth, v.off.satWarmth, false, [] (const VD& d) { return d.sat.warmth * 100.0f; });
+        add (sa.mix, v.off.satMix, false, [] (const VD& d) { return d.sat.mix * 100.0f; });
+    }
+    if (ro.lim >= 0)
+        add (c.limiters[(size_t) ro.lim].ceiling, v.off.ceiling, false, [] (const VD& d) { return d.ceilingDb; });
+    v.measureEq.store (ro.eq, std::memory_order_relaxed);
+    v.rolesKey = ro.key();
+    v.structKey = 0;   // fixed settings written anew
+}
+
+void Engine::updateVoiceRacks()
+{
+    for (int ch = 0; ch < kNumChannels; ++ch)
+    {
+        if (! isFxChannel (ch)) continue;
+        auto& v = fxOf (ch).voices[0];
+        if (v.on == nullptr) continue;
+        auto& chain = chainFor (ch);
+        const int at = isChannelActive (ch) ? chain.indexOf (Fx::voice, 0) : -1;
+        auto* head = chain.getSlot (at);
+        if (head == nullptr) { if (v.live.load() || ! v.driven.empty()) releaseVoiceRack (ch, v); v.buildFailed = false; continue; }
+        // A new Studio Voice (added, old session, pasted alone): its blocks are made once. Not again while the chain
+        // stays as it was when that failed (no free rack / instances: it then runs everything itself).
+        if (head->rack < 0 && ! (v.buildFailed && v.buildFailedAt == chain.getVersion()))
+        {
+            if (v.live.load()) releaseVoiceRack (ch, v);
+            v.buildFailed = ! makeVoiceRack (ch);
+            v.buildFailedAt = chain.getVersion();
+        }
+        const int r = head->rack;
+        if (r < 0 || ! chain.isVoiceRack (r)) { if (v.live.load() || ! v.driven.empty()) releaseVoiceRack (ch, v); continue; }
+        if (r != v.rack)
+        {
+            releaseVoiceRack (ch, v);
+            v.rack = r;
+        }
+        auto& info = chain.racks[(size_t) r];
+        const auto profile = v.profileIndex();
+        const bool comp2On = dsp::StudioVoice::recipe (profile).comp2On;
+
+        // Another profile: the peak compressor comes and goes with it (it is part of Radio and Singing).
+        if (v.structProfile != profile)
+        {
+            v.structProfile = profile;
+            auto ro = voiceRoles (chain, r);
+            if (comp2On && ro.comp2 < 0 && ro.comp >= 0)
+            {
+                const int after = chain.indexOf (Fx::comp, ro.comp) + 1;
+                if (addBuiltin (ch, Fx::comp, after) >= 0) chain.setRack (after, r);
+            }
+            else if (! comp2On && ro.comp2 >= 0)
+                removeBuiltin (ch, Fx::comp, ro.comp2);
+        }
+        if (const auto key = voiceRoles (chain, r).key(); key != v.rolesKey) bindVoiceStages (ch, v);
+
+        // Off or at amount 0: its blocks rest (it did nothing at all there before either).
+        // Not learned yet (30.11.: "Learn my mic" is needed first): nothing runs, the rack stays folded.
+        const bool learned = v.learned->isOn();
+        chain.rackHold[(size_t) r].store (! (learned && v.on->isOn() && v.amount->get() > 0.0f), std::memory_order_relaxed);
+        if (const bool folded = ! (learned && v.showFx->isOn()); info.folded != folded || info.showMacros || info.name != "Studio Voice")
+        {
+            info.folded = folded;
+            info.showMacros = false;
+            info.name = "Studio Voice";
+            chain.touch();
+        }
+        v.live.store (true, std::memory_order_release);
+
+        // What it runs now: without the user's offsets (to turn a change on a block into an offset) and with them.
+        const auto m = v.dsp.getMatch();
+        const auto o = v.offsets();
+        const float t = v.amountNorm();
+        const float noise = v.dsp.noiseFloorDb.load (std::memory_order_relaxed), level = v.dsp.fullLevelGain.load (std::memory_order_relaxed);
+        const auto base = dsp::StudioVoice::design (profile, t, noise, level, &m, nullptr);
+        const auto full = dsp::StudioVoice::design (profile, t, noise, level, &m, &o);
+
+        // Fixed settings of its blocks (filter types, knee, times it has no knob for): written when they are made, for
+        // another profile or another learned mic. Not turned all the time: the user may change them.
+        uint64_t sk = (uint64_t) profile * 131 + (uint64_t) full.numBands;
+        for (int b = 0; b < full.numBands; ++b) sk = sk * 31 + (uint64_t) full.bands[(size_t) b].type;
+        sk = sk * 1000003ull + v.fittedKey + v.rolesKey;
+        if (sk != v.structKey)
+        {
+            v.structKey = sk;
+            const auto ro = voiceRoles (chain, r);
+            auto& c = fxOf (ch);
+            if (ro.eq >= 0)
+            {
+                auto& eq = c.eqs[(size_t) ro.eq];
+                for (int b = 0; b < dsp::VoiceDesign::kBands; ++b)
+                {
+                    const auto u = (size_t) b;
+                    if (b < full.numBands)
+                    {
+                        eq.bandOn[u]->set (1.0f);
+                        eq.enabled[u]->set (1.0f);
+                        eq.type[u]->set ((float) full.bands[u].type);
+                        if (b == 0) { eq.q[u]->set (full.bands[u].q); eq.gain[u]->set (0.0f); }
+                    }
+                    else eq.bandOn[u]->set (0.0f);
+                }
+            }
+            if (ro.gate >= 0)
+            {
+                c.gates[(size_t) ro.gate].attack->set (full.gate.attackMs);
+                c.gates[(size_t) ro.gate].hold->set (full.gate.holdMs);
+            }
+            auto fixedComp = [&c] (int k, const dsp::CompSettings& cs, bool second)
+            {
+                if (k < 0) return;
+                auto& cp = c.comps[(size_t) k];
+                cp.knee->set (cs.kneeDb);
+                cp.autoGain->set (0.0f);
+                if (second) { cp.input->set (cs.inputDb); cp.makeup->set (cs.makeupDb); }
+            };
+            fixedComp (ro.comp, full.comp, false);
+            fixedComp (ro.comp2, full.comp2, true);
+            if (ro.sat >= 0)
+            {
+                auto& sa = c.saturations[(size_t) ro.sat];
+                sa.output->set (full.sat.outputDb);
+                sa.mode->set ((float) full.sat.mode);
+            }
+        }
+
+        // The knobs it turns. A value that is not what it set last was changed by the user (or MIDI): that becomes
+        // the offset, and the block keeps it while AMOUNT moves the rest.
+        for (auto& d : v.driven)
+        {
+            const float target = d.value (full);
+            if (! std::isfinite (target)) { d.last = std::numeric_limits<float>::quiet_NaN(); continue; }
+            const float cur = d.p->get();
+            if (std::isfinite (d.last) && ! nearlyEqual (cur, d.last))
+            {
+                const float b = d.value (base);
+                if (d.offset != nullptr && std::isfinite (b))
+                {
+                    const float off = d.octaves ? std::log2 (juce::jmax (1.0e-6f, cur) / juce::jmax (1.0e-6f, b)) : cur - b;
+                    d.offset->set (off, d.p->isExternalChange());
+                }
+                d.last = cur;
+                continue;
+            }
+            if (! nearlyEqual (cur, target)) d.p->setDriven (target);
+            d.last = d.p->get();
+        }
+
+        // The block's live line (LEVEL / COMP): its compressors' reduction now.
+        v.dsp.levelGain.store (full.comp.inputDb, std::memory_order_relaxed);
+        const auto ro = voiceRoles (chain, r);
+        float gr = 0.0f;
+        if (ro.comp >= 0)  { const float g = fxOf (ch).comps[(size_t) ro.comp].gr.load (std::memory_order_relaxed);  v.dsp.comp1Gr.store (g); gr += juce::jmax (0.0f, g); }
+        if (ro.comp2 >= 0) { const float g = fxOf (ch).comps[(size_t) ro.comp2].gr.load (std::memory_order_relaxed); v.dsp.comp2Gr.store (g); gr += juce::jmax (0.0f, g); }
+        v.dsp.compGr.store (gr, std::memory_order_relaxed);
+    }
+}
+
+void Engine::resetVoiceOffsets (int ch)
+{
+    if (! isFxChannel (ch)) return;
+    auto& v = fxOf (ch).voices[0];
+    for (auto* p : v.off.all()) p->reset();
+    for (auto& d : v.driven) d.last = std::numeric_limits<float>::quiet_NaN();
+}
+
+bool Engine::hasVoiceOffsets (int ch) const
+{
+    if (! isFxChannel (ch)) return false;
+    for (auto* p : fxOf (ch).voices[0].off.all()) if (p->get() != p->defaultValue) return true;
+    return false;
+}
+
+bool Engine::resetDrivenOffset (Param& p)
+{
+    if (! p.driven) return false;
+    for (int ch = 0; ch < kNumChannels; ++ch)
+    {
+        if (! isFxChannel (ch)) continue;
+        for (auto& d : fxOf (ch).voices[0].driven)
+            if (d.p == &p)
+            {
+                if (d.offset != nullptr) d.offset->reset();
+                d.last = std::numeric_limits<float>::quiet_NaN();
+                return true;
+            }
+    }
+    return false;
+}
+
+//==============================================================================
+Param* Engine::linkTarget (int ch, int slotIndex, const juce::String& key) const
+{
+    if (! isFxChannel (ch)) return nullptr;
+    auto* s = chainFor (ch).getSlot (slotIndex);
+    if (s == nullptr || s->isPlugin() || key.startsWithChar ('@')) return nullptr;
+    return params.find (channelPrefix (ch) + fxPart (s->builtin, s->fxInstance) + key);
+}
+
+int Engine::slotOfParam (int ch, const Param& p, juce::String* key) const
+{
+    if (! isFxChannel (ch)) return -1;
+    const auto& chain = chainFor (ch);
+    const auto prefix = channelPrefix (ch);
+    for (int i = 0; i < chain.size(); ++i)
+    {
+        auto* s = chain.getSlot (i);
+        if (s->isPlugin()) continue;
+        const auto base = prefix + fxPart (s->builtin, s->fxInstance);
+        if (p.id.startsWith (base + "."))
+        {
+            if (key != nullptr) *key = p.id.substring (base.length());
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool Engine::linkToMacro (int ch, const Param& p, int macro)
+{
+    juce::String key;
+    const int i = slotOfParam (ch, p, &key);
+    auto& chain = chainFor (ch);
+    auto* s = chain.getSlot (i);
+    if (s == nullptr || s->rack < 0 || ! juce::isPositiveAndBelow (macro, kMacros) || key == ".on") return false;
+    bool first = true;
+    for (int j = 0; j < chain.size(); ++j)
+        for (auto& l : chain.getSlot (j)->links)
+            if (chain.getSlot (j)->rack == s->rack && l.macro == macro) first = false;
+    s->links.erase (std::remove_if (s->links.begin(), s->links.end(), [&] (const MacroLink& l) { return l.key == key; }), s->links.end());
+    s->links.push_back ({ macro, key, 0.0f, 1.0f });
+    // The first link: the macro takes the parameter's place, so nothing jumps. Later ones follow the macro.
+    if (first)
+        if (auto* m = chain.rackMacro[(size_t) s->rack][(size_t) macro]) m->setNormalised (p.getNormalised());
+    chain.touch();   // saved with the session
+    updateRackMacros (true);
+    return true;
+}
+
+bool Engine::linkPluginToMacro (int ch, int slotIndex, int paramIndex, int macro)
+{
+    auto& chain = chainFor (ch);
+    auto* s = chain.getSlot (slotIndex);
+    if (s == nullptr || ! s->isPlugin() || s->rack < 0 || ! juce::isPositiveAndBelow (macro, kMacros)) return false;
+    auto& ps = s->instance->getParameters();
+    if (! juce::isPositiveAndBelow (paramIndex, ps.size())) return false;
+    const auto key = "@" + juce::String (paramIndex);
+    bool first = true;
+    for (int j = 0; j < chain.size(); ++j)
+        for (auto& l : chain.getSlot (j)->links)
+            if (chain.getSlot (j)->rack == s->rack && l.macro == macro) first = false;
+    s->links.erase (std::remove_if (s->links.begin(), s->links.end(), [&] (const MacroLink& l) { return l.key == key; }), s->links.end());
+    s->links.push_back ({ macro, key, 0.0f, 1.0f });
+    if (first)
+        if (auto* m = chain.rackMacro[(size_t) s->rack][(size_t) macro]) m->setNormalised (ps[paramIndex]->getValue());
+    chain.touch();
+    updateRackMacros (true);
+    return true;
+}
+
+juce::String Engine::linkName (int ch, int slotIndex, const MacroLink& l) const
+{
+    auto* s = chainFor (ch).getSlot (slotIndex);
+    if (s == nullptr) return l.key;
+    if (s->isPlugin())
+    {
+        auto& ps = s->instance->getParameters();
+        const int idx = l.key.substring (1).getIntValue();
+        return s->instance->getName() + ": " + (juce::isPositiveAndBelow (idx, ps.size()) ? ps[idx]->getName (40) : l.key);
+    }
+    if (auto* p = linkTarget (ch, slotIndex, l.key))
+    {
+        // The parameter's name without the channel ("In 1 Comp 2 Threshold" -> "Comp 2 Threshold").
+        auto words = juce::StringArray::fromTokens (p->name, " ", {});
+        const int skip = words[0] == "Rec" ? 3 : (words[0] == "In" || words[0] == "Bus") ? 2 : 0;
+        words.removeRange (0, juce::jmin (skip, words.size() - 1));
+        return words.joinIntoString (" ");
+    }
+    return fxName (s->builtin) + ": " + l.key;
+}
+
+void Engine::updateRackMacros (bool force)
+{
+    const auto count = Param::changeCount();
+    if (! force && count == macroChangeSeen) return;
+    macroChangeSeen = count;
+    for (int ch = 0; ch < kNumChannels; ++ch)
+    {
+        if (! isFxChannel (ch)) continue;
+        auto& chain = chainFor (ch);
+        if (chain.size() == 0) continue;
+        for (int r = 0; r < kRacks; ++r)
+        {
+            auto& info = chain.racks[(size_t) r];
+            uint32_t moved = 0;   // bit m: macro m changed
+            for (int m = 0; m < kMacros; ++m)
+                if (auto* p = chain.rackMacro[(size_t) r][(size_t) m]; p != nullptr && (force || p->getVersion() != info.seen[(size_t) m]))
+                {
+                    info.seen[(size_t) m] = p->getVersion();
+                    moved |= 1u << m;
+                }
+            if (moved == 0) continue;
+            for (int i = 0; i < chain.size(); ++i)
+            {
+                auto* s = chain.getSlot (i);
+                if (s->rack != r) continue;
+                for (auto& l : s->links)
+                {
+                    if ((moved & (1u << l.macro)) == 0) continue;
+                    const float t = chain.rackMacro[(size_t) r][(size_t) l.macro]->getNormalised();
+                    const float v = juce::jlimit (0.0f, 1.0f, l.lo + (l.hi - l.lo) * t);
+                    if (s->isPlugin())
+                    {
+                        auto& ps = s->instance->getParameters();
+                        const int idx = l.key.substring (1).getIntValue();
+                        if (juce::isPositiveAndBelow (idx, ps.size()) && std::abs (ps[idx]->getValue() - v) > 1.0e-6f)
+                            ps[idx]->setValueNotifyingHost (v);
+                    }
+                    else if (auto* p = linkTarget (ch, i, l.key))
+                        p->setNormalised (v, true);   // like MIDI: the macro is the undo step, not every target
+                }
+            }
+        }
+    }
+}
+
 void Engine::startVoiceLearn (int ch)
 {
     if (! isFxChannel (ch)) return;
@@ -1651,9 +2221,26 @@ void Engine::startVoiceLearn (int ch)
     }
     v.analyzer.reset (sampleRate, 85.0, true);
     v.learnState = VoiceFx::Learn::listening;
+    v.suggestDenoiser = false;
     v.learnProgress = 0.0f;
     v.learnMessage = "Speak normally ...";
     v.listening.store (true, std::memory_order_release);
+}
+
+void Engine::startNoiseLearn (int ch)
+{
+    if (! isFxChannel (ch)) return;
+    startVoiceLearn (ch);   // the same ring
+    auto& v = fxOf (ch).voices[0];
+    v.learnState = VoiceFx::Learn::quiet;
+    v.quietLevels.clear();
+    v.quietPeaks.clear();
+    v.quietEnv = 0.0f;
+    v.quietSeconds = 0.0;
+    v.quietProgress = 0.0f;
+    v.quietNoiseDb = -120.0f;
+    v.denoiserAsked = false;
+    v.learnMessage = "Stay quiet ...";
 }
 
 void Engine::cancelVoiceLearn (int ch)
@@ -1672,7 +2259,23 @@ void Engine::forgetVoiceLearn (int ch)
     auto& v = fxOf (ch).voices[0];
     v.learned->set (0.0f);
     v.pitch->reset();
+    for (auto* p : { v.noise, v.speech, v.range, v.crest, v.rumble, v.noisePeak }) p->reset();
     for (auto* m : v.mic) m->reset();
+}
+
+bool Engine::addVoiceDenoiser (int ch)
+{
+    if (! isFxChannel (ch)) return false;
+    auto& chain = chainFor (ch);
+    const int at = chain.indexOf (Fx::voice, 0);
+    if (addBuiltin (ch, Fx::denoiser, at >= 0 ? at : -1) < 0) return false;
+    // What Studio Voice hears gets quieter in the pauses: its learned floor follows (the denoiser takes about 20 dB
+    // off steady noise with room to spare; the live measurement then finds the rest).
+    auto& v = fxOf (ch).voices[0];
+    v.noise->set (juce::jmax (-90.0f, v.noise->get() - 20.0f));
+    if (v.noisePeak->get() > -120.0f) v.noisePeak->set (juce::jmax (-100.0f, v.noisePeak->get() - 20.0f));
+    v.suggestDenoiser = false;
+    return true;
 }
 
 void Engine::updateVoices()
@@ -1683,6 +2286,61 @@ void Engine::updateVoices()
         if (! isFxChannel (ch)) continue;
         auto& v = fxOf (ch).voices[0];
         if (v.learned == nullptr) continue;
+        if (v.learnState == VoiceFx::Learn::quiet)
+        {
+            // Silence first (wish of the user 30.11.: the gate is set from it): levels of short pieces; the noise floor
+            // is their 30th percentile (a cough or a word in between does not count).
+            constexpr double kQuietSeconds = 3.0;
+            if (const int n = v.ring.available(); n > 0)
+            {
+                std::vector<float> l ((size_t) n), r ((size_t) n);
+                float* dst[2] = { l.data(), r.data() };
+                v.ring.read (dst, 2, n);
+                const int piece = juce::jmax (1, (int) (sampleRate * 0.02));
+                const float envCoef = (float) std::exp (-1.0 / (0.005 * sampleRate));   // the gate's detector (dsp::Gate)
+                for (int at = 0; at + piece <= n; at += piece)
+                {
+                    double ms = 0.0;
+                    float top = 0.0f;
+                    for (int i = at; i < at + piece; ++i)
+                    {
+                        const double x = 0.5 * (l[(size_t) i] + r[(size_t) i]);
+                        ms += x * x;
+                        const float a = juce::jmax (std::abs (l[(size_t) i]), std::abs (r[(size_t) i]));
+                        v.quietEnv = a > v.quietEnv ? a : v.quietEnv * envCoef + a * (1.0f - envCoef);
+                        top = juce::jmax (top, v.quietEnv);
+                    }
+                    v.quietLevels.push_back ((float) (10.0 * std::log10 (ms / piece + 1.0e-20)));
+                    v.quietPeaks.push_back (20.0f * std::log10 (top + 1.0e-10f));
+                }
+                v.quietSeconds += n / sampleRate;
+            }
+            v.quietProgress = (float) juce::jlimit (0.0, 1.0, v.quietSeconds / kQuietSeconds);
+            if (v.quietSeconds >= kQuietSeconds && ! v.quietLevels.empty())
+            {
+                auto lv = v.quietLevels;
+                const auto k = (long) (0.3 * (double) lv.size());
+                std::nth_element (lv.begin(), lv.begin() + k, lv.end());
+                v.quietNoiseDb = lv[(size_t) k];
+                // The noise's peaks: 90th percentile of the pieces' highest detector value (a click in between does not count).
+                auto pk = v.quietPeaks;
+                const auto kp = (long) (0.9 * (double) (pk.size() - 1));
+                std::nth_element (pk.begin(), pk.begin() + kp, pk.end());
+                v.listening.store (false, std::memory_order_release);
+                v.noise->set (v.quietNoiseDb);
+                v.noisePeak->set (pk[(size_t) kp]);
+                v.learnState = VoiceFx::Learn::done;
+                v.learnMessage = "Noise floor " + juce::String (juce::roundToInt (v.quietNoiseDb)) + " dB (peaks "
+                               + juce::String (juce::roundToInt (pk[(size_t) kp])) + " dB)";
+                // Loud noise and no denoiser: offer one (the voice is not known yet: by the level alone).
+                if (v.quietNoiseDb > -60.0f && ! chainFor (ch).hasBuiltin (Fx::denoiser))
+                {
+                    v.suggestDenoiser = true;
+                    v.denoiserAsked = true;
+                }
+            }
+            continue;
+        }
         if (v.learnState == VoiceFx::Learn::listening)
         {
             std::vector<float> l, r;
@@ -1701,9 +2359,25 @@ void Engine::updateVoices()
             {
                 v.listening.store (false, std::memory_order_release);
                 for (int b = 0; b < match::kBands; ++b) v.mic[(size_t) b]->set (c[(size_t) b]);
+                // How it behaves over time, and rumble below the voice (55 Hz against 200 Hz in the spectrum).
+                if (const auto dyn = v.analyzer.dynamics(); dyn.valid)
+                {
+                    if (v.noisePeak->get() <= -120.0f) v.noise->set (dyn.noiseDb);   // no silence measured: from the speech's pauses
+                    v.speech->set (dyn.speechDb);
+                    v.range->set (dyn.rangeDb);
+                    v.crest->set (dyn.crestDb);
+                }
+                v.rumble->set (juce::jmax (0.0f, (float) (match::curveAt (c, 55.0) - match::curveAt (c, 200.0)) + 3.0f));
                 const double f0 = v.analyzer.pitchHz (0.5);
                 v.pitch->set ((float) v.analyzer.pitchHz (0.1));
                 v.learned->set (1.0f);
+                // Noise heard (loud pauses or little room between them and the voice) and no denoiser yet: offer one.
+                const bool noisy = v.noise->get() > -60.0f || v.speech->get() - v.noise->get() < 30.0f;
+                if (noisy && ! v.denoiserAsked && ! chainFor (ch).hasBuiltin (Fx::denoiser))
+                {
+                    v.suggestDenoiser = true;
+                    v.denoiserAsked = true;
+                }
                 v.learnState = VoiceFx::Learn::done;
                 v.learnMessage = f0 > 0.0 ? "Learned: EQ matched to this mic (voice around " + juce::String (juce::roundToInt (f0)) + " Hz)"
                                           : juce::String ("Learned: EQ matched to this mic");
@@ -1722,6 +2396,7 @@ void Engine::updateVoices()
             key = (uint64_t) v.profileIndex() + 1;
             for (auto* m : v.mic) key = key * 1000003ull + m->getVersion();
             key = key * 1000003ull + v.pitch->getVersion();
+            for (auto* p : { v.noise, v.speech, v.range, v.crest, v.rumble, v.noisePeak }) key = key * 1000003ull + p->getVersion();
         }
         if (key == v.fittedKey) continue;
         v.fittedKey = key;
@@ -1759,6 +2434,13 @@ void Engine::updateVoices()
             }
             for (const auto& b : bands)
                 if (m.n < dsp::VoiceDesign::kMaxMatch) m.bands[(size_t) m.n++] = { b.type, b.freq, b.q, b.gainDb };
+            m.learned = true;
+            m.noiseDb = v.noise->get();
+            m.speechDb = v.speech->get();
+            m.rangeDb = v.range->get();
+            m.crestDb = v.crest->get();
+            m.rumbleDb = v.rumble->get();
+            m.noisePeakDb = v.noisePeak->get();
         }
         v.dsp.setMatch (m);
     }
@@ -3239,6 +3921,8 @@ void Engine::runFxChain (ChannelFx& s, float* l, float* r, int n, bool timed, bo
                     if (k == tapEq) s.spectrum.pushPre (l, r, n);
                     s.eqs[i].process (l, r, n, sampleRate);
                     if (k == tapEq) { s.spectrum.push (l, r, n); tapped = true; }
+                    if (auto& v = s.voices[0]; k == v.measureEq.load (std::memory_order_relaxed) && v.live.load (std::memory_order_acquire))
+                        v.dsp.analyse (l, r, n, v.profileIndex());   // Studio Voice measures after its EQ
                     lap (DspTimes::eq);
                     break;
                 case Fx::gate:
@@ -3283,7 +3967,17 @@ void Engine::runFxChain (ChannelFx& s, float* l, float* r, int n, bool timed, bo
                         const float* src[2] = { l, r };
                         v.ring.write (src, 2, n);
                     }
-                    v.dsp.process (l, r, n, v.profileIndex(), v.on->isOn() ? v.amountNorm() : 0.0f);
+                    if (v.live.load (std::memory_order_acquire))
+                    {
+                        // Its blocks run the chain; it only measures (after its EQ, else here).
+                        if (v.measureEq.load (std::memory_order_relaxed) < 0 && v.on->isOn() && v.amount->get() > 0.0f)
+                            v.dsp.analyse (l, r, n, v.profileIndex());
+                    }
+                    else
+                    {
+                        const auto off = v.offsets();
+                        v.dsp.process (l, r, n, v.profileIndex(), v.on->isOn() && v.learned->isOn() ? v.amountNorm() : 0.0f, &off);
+                    }
                     lap (DspTimes::voice);
                     break;
                 }

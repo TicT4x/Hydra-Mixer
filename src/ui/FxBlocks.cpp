@@ -125,9 +125,9 @@ public:
     void paintOverChildren (juce::Graphics& g) override
     {
         if (shownMatch || eq.bandOn[(size_t) graph.getSelectedBand()]->isOn()) return;
-        g.setColour (theme::textDim);
+        g.setColour (theme::textFaint);
         g.setFont (theme::font (11.5f));
-        g.drawFittedText ("Click the curve\nto add a band", section.subCard, juce::Justification::centred, 2);
+        g.drawFittedText ("No band", section.subCard, juce::Justification::centred, 1);
     }
 
 private:
@@ -279,7 +279,7 @@ public:
         if (! needsDenoiser()) return;
         g.setColour (theme::warn);
         g.setFont (theme::font (11.0f));
-        g.drawFittedText ("Voice Key needs the denoiser on. Until then the gate works on level only.", hint, juce::Justification::centredLeft, 3, 1.0f);
+        g.drawFittedText ("Voice Key needs a denoiser", hint, juce::Justification::centredLeft, 2, 1.0f);
     }
 
 private:
@@ -922,7 +922,7 @@ public:
         {
             g.setColour (theme::textDim);
             g.setFont (theme::font (10.5f));
-            g.drawFittedText ("Choose your headphones above", plot.reduced (6), juce::Justification::centred, 2);
+            g.drawFittedText ("No headphones", plot.reduced (6), juce::Justification::centred, 1);
         }
     }
 
@@ -1240,43 +1240,123 @@ private:
     bool hover = false, lit = false;
 };
 
-/** Studio Voice: a profile, one AMOUNT knob, what it does right now (leveling, compression), "Learn my mic"
-    (Engine::startVoiceLearn) and a button that turns it into the real effects (Engine::convertVoice). */
+/** Microphone symbol button in a block's header (Studio Voice: learn the mic again). */
+class MicButton final : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    std::function<void()> onClick, onMenu;
+    bool lit = false;
+    MicButton() { setMouseCursor (juce::MouseCursor::PointingHandCursor); }
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (1.0f);
+        if (hover || lit) { g.setColour (lit ? theme::fxVoice.withAlpha (0.25f) : theme::raised); g.fillRoundedRectangle (r, 4.0f); }
+        const auto c = r.getCentre();
+        const auto col = lit ? theme::fxVoice : hover ? theme::text : theme::textDim;
+        g.setColour (col);
+        g.drawRoundedRectangle (juce::Rectangle<float> (6.0f, 10.0f).withCentre (c.translated (0.0f, -2.5f)), 3.0f, 1.5f);
+        juce::Path arc;
+        arc.addCentredArc (c.x, c.y - 1.5f, 5.5f, 5.0f, 0.0f, juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi * 3.0f, true);
+        g.strokePath (arc, juce::PathStrokeType (1.4f));
+        g.drawLine (c.x, c.y + 3.5f, c.x, c.y + 6.5f, 1.4f);
+    }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (! e.mouseWasClicked()) return;
+        if (e.mods.isPopupMenu()) { if (onMenu) onMenu(); return; }
+        if (onClick) onClick();
+    }
+    void mouseEnter (const juce::MouseEvent&) override { hover = true; repaint(); }
+    void mouseExit (const juce::MouseEvent&) override  { hover = false; repaint(); }
+private:
+    bool hover = false;
+};
+
+/** Over Studio Voice's controls until the mic was learned (30.11., wishes of the user: "Learn my mic is needed the first
+    time, blur the options"; then "two buttons, noise floor and the voice itself, so it is obvious"): the controls
+    blurred behind, two steps with a button each, what each measured. */
+class LearnGate final : public juce::Component
+{
+public:
+    LearnGate() : noiseButton ("1  NOISE FLOOR", theme::fxVoice), voiceButton ("2  VOICE", theme::fxVoice)
+    {
+        addAndMakeVisible (noiseButton);
+        addAndMakeVisible (voiceButton);
+    }
+    BlockButton noiseButton, voiceButton;
+    juce::Image backdrop;          // the blurred controls
+    juce::String noiseText, voiceText;   // under each step: what to do / what it measured
+    bool noiseDone = false, warnVoice = false;
+    void paint (juce::Graphics& g) override
+    {
+        if (backdrop.isValid()) g.drawImage (backdrop, getLocalBounds().toFloat());
+        g.setColour (theme::panel2.withAlpha (0.78f));
+        g.fillRoundedRectangle (getLocalBounds().toFloat(), 6.0f);
+        g.setColour (theme::text);
+        g.setFont (theme::font (12.5f, true));
+        g.drawFittedText ("Set it up for your mic", title, juce::Justification::centred, 1, 0.8f);
+        g.setFont (theme::font (11.5f));
+        g.setColour (noiseDone ? theme::fxVoice : theme::textDim);
+        g.drawFittedText (noiseText, noiseInfo, juce::Justification::centredLeft, 3, 0.85f);
+        g.setColour (warnVoice ? theme::warn : theme::textDim);
+        g.drawFittedText (voiceText, voiceInfo, juce::Justification::centredLeft, 3, 0.85f);
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (10, 6);
+        title = r.removeFromTop (20);
+        r.removeFromTop (4);
+        const int rowH = juce::jmax (30, (r.getHeight() - 6) / 2);
+        auto row1 = r.removeFromTop (rowH);
+        r.removeFromTop (6);
+        auto row2 = r.removeFromTop (rowH);
+        noiseButton.setBounds (row1.removeFromLeft (112).withSizeKeepingCentre (112, 24));
+        voiceButton.setBounds (row2.removeFromLeft (112).withSizeKeepingCentre (112, 24));
+        noiseInfo = row1.withTrimmedLeft (8);
+        voiceInfo = row2.withTrimmedLeft (8);
+    }
+private:
+    juce::Rectangle<int> title, noiseInfo, voiceInfo;
+};
+
+/** Studio Voice: a profile, one AMOUNT knob, what it does right now (leveling, compression). Heads the rack of its
+    effects: EFFECTS shows them; shown, RESET TWEAKS takes the user's changes on them back and SPLIT keeps them without
+    Studio Voice. Before anything runs it must have heard the mic once (LearnGate); the mic in the header learns again. */
 class VoiceUnit final : public juce::Component, public ShownTimer
 {
 public:
     VoiceUnit (UiContext& c, int channel, int instance, const juce::String& title)
-        : engine (c.engine), ch (channel), fx (c.engine.fxOf (channel).voices[(size_t) instance]), section (title, theme::fxVoice),
+        : ctx (c), engine (c.engine), ch (channel), fx (c.engine.fxOf (channel).voices[(size_t) instance]), section (title, theme::fxVoice),
           on (c, *fx.on, "ON", theme::fxVoice), amount (c, *fx.amount, "AMOUNT", theme::fxVoice),
           profile (c, *fx.profile, theme::fxVoice, { "PODCAST", "RADIO", "STREAM", "SINGING" }),
-          learn ("LEARN MY MIC", theme::fxVoice), split ("SPLIT", theme::fxVoice)
+          reset ("RESET TWEAKS", theme::fxVoice), split ("SPLIT", theme::fxVoice),
+          showFx (c, *fx.showFx, "EFFECTS", theme::fxVoice)
     {
         addAndMakeVisible (section);
-        for (juce::Component* x : std::initializer_list<juce::Component*> { &on, &amount, &profile, &learn, &split }) section.addAndMakeVisible (x);
-        learn.setTooltip ("Talk normally for about 10 seconds: Studio Voice hears how your microphone sounds and sets the EQ so "
-                          "your voice gets the sound of the profile (like a match EQ). Click again to learn anew, right-click to forget it");
-        learn.onClick = [this]
-        {
-            if (fx.learnState == VoiceFx::Learn::listening) engine.cancelVoiceLearn (ch);
-            else engine.startVoiceLearn (ch);
-            timerCallback();
-        };
-        learn.onMenu = [this]
-        {
-            juce::PopupMenu m;
-            m.addItem (fx.learnState == VoiceFx::Learn::listening ? "Stop listening" : "Learn my mic", [this] { learn.onClick(); });
-            m.addItem ("Forget the learned mic (use the profile's fixed EQ)", fx.learned->isOn(), false, [this] { engine.forgetVoiceLearn (ch); timerCallback(); });
-            m.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
-        };
+        for (juce::Component* x : std::initializer_list<juce::Component*> { &on, &amount, &profile, &reset, &split, &showFx, &mic })
+            section.addAndMakeVisible (x);
+        section.addChildComponent (gate);
+        section.headerExtra = 30;
+        showFx.setTooltip ("Show the effects Studio Voice runs (EQ, gate, compressor, saturation, limiter) as the blocks of its "
+                           "rack: they move live with AMOUNT. What you change on them stays on top of what Studio Voice chooses "
+                           "(double-click a knob: back to Studio Voice's value). Click again to fold the rack (your changes stay)");
+        reset.setTooltip ("Take back everything you changed on its effects: every knob goes where Studio Voice puts it for this AMOUNT");
+        reset.onClick = [this] { engine.resetVoiceOffsets (ch); timerCallback(); };
+        mic.setTooltip (kMicTip);
+        mic.onClick = [this] { learnMenu(); };
+        mic.onMenu = [this] { learnMenu(); };
+        gate.noiseButton.setTooltip ("Say nothing for 3 seconds: the noise of your room and mic, the gate is set above it");
+        gate.voiceButton.setTooltip ("Talk normally for about 10 seconds: how your mic and voice sound, every effect is set for them");
+        gate.noiseButton.onClick = [this] { learn (true); };
+        gate.voiceButton.onClick = [this] { learn (false); };
         amount.alwaysShowValue = true;
-        amount.setTooltip ("How much studio sound: 0 % = untouched. EQ, gate, compression, leveling and saturation "
-                           "all follow this one knob");
+        amount.setTooltip (kAmountTip);
         juce::String tip = "The kind of sound:";
         for (int p = 0; p < dsp::StudioVoice::numProfiles; ++p)
             tip << "\n" << dsp::StudioVoice::profileNames()[p] << ": " << dsp::StudioVoice::profileHint (p);
         profile.setTooltip (tip);
-        split.setTooltip ("Replace Studio Voice with the effects it runs (EQ, Gate, Compressor, Saturation, Limiter) "
-                          "at their current settings, to fine-tune them. Sounds the same; the automatic leveling is frozen at its current value");
+        split.setTooltip ("Keep its effects as they are now, without Studio Voice (they stop following AMOUNT and the leveling is "
+                          "frozen at its current value)");
         split.onClick = [&e = c.engine, ch = channel, k = instance, safe = juce::Component::SafePointer<VoiceUnit> (this)]
         {
             juce::MessageManager::callAsync ([&e, ch, k, safe]
@@ -1290,66 +1370,205 @@ public:
     }
     Section& getSection() noexcept { return section; }
 
+    static constexpr int kBaseWidth = 270;
+
     void resized() override
     {
         section.setBounds (getLocalBounds());
         on.setBounds (section.headerSlot());
+        mic.setBounds (section.headerSlot().withRight (section.beforeSwitch()).withLeft (section.beforeSwitch() - 26));
         auto cc = section.content();
+        gateArea = cc;
         profile.setBounds (cc.removeFromTop (20));
         {
+            // Folded: only EFFECTS. Shown: also take the tweaks back, split.
             auto row = cc.removeFromBottom (20);
-            split.setBounds (row.removeFromRight (juce::jmin (70, row.getWidth() / 3)));
-            row.removeFromRight (6);
-            learn.setBounds (row);
+            const bool shown = fx.showFx->isOn() && fx.learned->isOn();
+            reset.setVisible (shown);
+            split.setVisible (shown);
+            if (shown)
+            {
+                const int w = (row.getWidth() - 8) / 3;
+                showFx.setBounds (row.removeFromLeft (w - 10));
+                row.removeFromLeft (4);
+                split.setBounds (row.removeFromRight (w - 10));
+                row.removeFromRight (4);
+                reset.setBounds (row);
+            }
+            else showFx.setBounds (row);
         }
         cc.removeFromBottom (4);
         infoArea = cc.removeFromBottom (14);
         cc.removeFromTop (2);
         amount.setBounds (cc.withSizeKeepingCentre (90, juce::jmin (cc.getHeight(), 80)));
+        gate.setBounds (gateArea);
+        if (gate.isVisible()) blurBehindGate();
     }
 
     void paintOverChildren (juce::Graphics& g) override
     {
-        if (infoArea.isEmpty()) return;
-        g.setFont (theme::font (9.5f));
-        g.setColour (theme::textFaint);
-        g.drawFittedText (info, infoArea + section.getPosition(), juce::Justification::centred, 1, 0.75f);
+        if (infoArea.isEmpty() || gate.isVisible()) return;
+        auto r = infoArea + section.getPosition();
+        if (fx.learnState == VoiceFx::Learn::listening)   // re-learning: a bar while it listens to speech
+        {
+            g.setColour (theme::raised);
+            g.fillRoundedRectangle (r.toFloat().reduced (20.0f, 4.0f), 3.0f);
+            g.setColour (theme::fxVoice);
+            g.fillRoundedRectangle (r.toFloat().reduced (20.0f, 4.0f).withWidth ((r.getWidth() - 40.0f) * fx.learnProgress), 3.0f);
+            return;
+        }
+        if (info.isEmpty()) return;
+        g.setFont (theme::font (10.0f));
+        g.setColour (theme::warn);
+        g.drawFittedText (info, r, juce::Justification::centred, 1, 0.75f);
     }
 
 private:
-    void timerCallback() override
+    bool busy() const { return fx.learnState == VoiceFx::Learn::quiet || fx.learnState == VoiceFx::Learn::listening; }
+
+    /** Starts a step (noise floor or voice); clicking the running one stops it. */
+    void learn (bool noise)
     {
-        // Live values, written only when they change visibly (one decimal for leveling, whole dB otherwise).
-        // Learn button and its message (a result stays 4 s in the info line).
-        const bool listening = fx.learnState == VoiceFx::Learn::listening;
-        if (fx.learnState != shownState) { shownState = fx.learnState; messageUntil = juce::Time::getMillisecondCounter() + 4000; }
-        learn.setText (listening ? "LISTENING ... " + juce::String (juce::roundToInt (fx.learnProgress * 100.0f)) + " %"
-                                 : fx.learned->isOn() ? "MIC LEARNED" : "LEARN MY MIC");
-        learn.setProgress (listening ? fx.learnProgress : -1.0f);
-        learn.setLit (! listening && fx.learned->isOn());
-        juce::String t;
-        if (listening) t = "Talk normally until the bar is full";
-        else if ((fx.learnState == VoiceFx::Learn::done || fx.learnState == VoiceFx::Learn::failed)
-                 && juce::Time::getMillisecondCounter() < messageUntil) t = fx.learnMessage;
-        else if (! fx.on->isOn() || fx.amount->get() <= 0.0f) t = "off";
-        else
+        const bool runningThis = noise ? fx.learnState == VoiceFx::Learn::quiet : fx.learnState == VoiceFx::Learn::listening;
+        if (busy()) engine.cancelVoiceLearn (ch);
+        if (! runningThis)
         {
-            // Measured values, not settings: the leveling rides the voice slowly and the compression follows every
-            // syllable. Shown as the mean of the last second, written once per second (like DSP Load), so it stays calm.
-            sumLevel += fx.dsp.levelGain.load();
-            sumGr += fx.dsp.compGr.load();
-            if (++ticks >= 12 || shownLevel.isEmpty())
-            {
-                auto db = [] (float v) { return (v >= 0.05f ? "+" : v <= -0.05f ? "-" : "") + juce::String (std::abs (v), 1) + " dB"; };
-                shownLevel = "LEVEL " + db (sumLevel / (float) ticks) + "    COMP " + db (-sumGr / (float) ticks);
-                sumLevel = sumGr = 0.0f; ticks = 0;
-            }
-            t = shownLevel;
+            if (noise) engine.startNoiseLearn (ch);
+            else engine.startVoiceLearn (ch);
         }
-        if (t != shownLevel) { shownLevel.clear(); sumLevel = sumGr = 0.0f; ticks = 0; }
-        if (t != info) { info = t; repaint (infoArea + section.getPosition()); }
+        timerCallback();
     }
 
+    void learnMenu()
+    {
+        juce::PopupMenu m;
+        if (busy()) m.addItem ("Stop", [this] { engine.cancelVoiceLearn (ch); timerCallback(); });
+        m.addItem ("1  Measure the noise floor again (3 s of silence)", ! busy(), false, [this] { learn (true); });
+        m.addItem ("2  Learn the voice again (about 10 s of speech)", ! busy(), false, [this] { learn (false); });
+        m.addSeparator();
+        m.addItem ("Forget the learned mic", fx.learned->isOn() || fx.noisePeak->get() > -120.0f, false,
+                   [this] { engine.forgetVoiceLearn (ch); timerCallback(); });
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&mic));
+    }
+
+    /** The controls under the gate, blurred (a snapshot: they do not move while nothing runs). */
+    void blurBehindGate()
+    {
+        if (gateArea.isEmpty()) return;
+        gate.setVisible (false);
+        auto img = section.createComponentSnapshot (gateArea, true, 1.0f);
+        gate.setVisible (true);
+        juce::ImageConvolutionKernel k (13);
+        k.createGaussianBlur (5.0f);
+        k.applyToImage (img, img, img.getBounds());
+        gate.backdrop = img;
+        gate.repaint();
+    }
+
+    void timerCallback() override
+    {
+        // Not learned yet: the gate over everything (and its button shows the progress).
+        const bool quiet = fx.learnState == VoiceFx::Learn::quiet;
+        const bool listening = quiet || fx.learnState == VoiceFx::Learn::listening;
+        const float progress = quiet ? fx.quietProgress : fx.learnProgress;
+        const bool needGate = ! fx.learned->isOn();
+        if (needGate != gate.isVisible())
+        {
+            gate.setVisible (needGate);
+            resized();
+        }
+        if (needGate)
+        {
+            // Step 1: the noise floor; step 2 (lit once step 1 is done): the voice.
+            const bool noiseDone = fx.noisePeak->get() > -120.0f;
+            const bool talking = fx.learnState == VoiceFx::Learn::listening;
+            auto pct = [] (float p) { return juce::String (juce::roundToInt (p * 100.0f)) + " %"; };
+            gate.noiseButton.setText (quiet ? "QUIET ... " + pct (progress) : noiseDone ? "1  AGAIN" : "1  NOISE FLOOR");
+            gate.noiseButton.setProgress (quiet ? progress : -1.0f);
+            gate.noiseButton.setLit (! noiseDone && ! quiet);
+            gate.voiceButton.setText (talking ? "TALK ... " + pct (progress) : "2  VOICE");
+            gate.voiceButton.setProgress (talking ? progress : -1.0f);
+            gate.voiceButton.setLit (noiseDone && ! talking);
+            gate.voiceButton.setAlpha (noiseDone || talking ? 1.0f : 0.45f);
+            // Short: what to do is in the buttons' tooltips (wish of the user 30.11.: tooltips instead of small texts).
+            const auto noiseText = quiet ? juce::String ("Stay quiet ...")
+                                 : noiseDone ? "Noise " + juce::String (juce::roundToInt (fx.noise->get())) + " dB"
+                                 : juce::String ("3 s silence");
+            if (noiseDone)
+                gate.noiseButton.setTooltip ("Noise floor " + juce::String (juce::roundToInt (fx.noise->get())) + " dB, peaks "
+                                             + juce::String (juce::roundToInt (fx.noisePeak->get())) + " dB: the gate opens above them. Click: measure again");
+            const bool failed = fx.learnState == VoiceFx::Learn::failed;
+            const auto voiceText = talking ? juce::String ("Talk normally ...")
+                                 : failed ? fx.learnMessage
+                                 : juce::String ("10 s speech");
+            if (noiseText != gate.noiseText || voiceText != gate.voiceText || noiseDone != gate.noiseDone || failed != gate.warnVoice)
+            {
+                gate.noiseText = noiseText; gate.voiceText = voiceText; gate.noiseDone = noiseDone; gate.warnVoice = failed;
+                gate.repaint();
+            }
+        }
+        mic.lit = listening;
+        mic.repaint();
+        // Learning heard noise and there is no denoiser: ask once whether to put one in front.
+        if (fx.suggestDenoiser)
+        {
+            fx.suggestDenoiser = false;
+            const float noise = fx.noise->get(), gap = fx.speech->get() - noise;
+            juce::Component::SafePointer<VoiceUnit> safe (this);
+            dialog::show (getTopLevelComponent(), dialog::Kind::question, "Noise on this mic",
+                          "There is steady noise at " + juce::String (juce::roundToInt (noise)) + " dB"
+                              + (fx.learned->isOn() ? ", only " + juce::String (juce::roundToInt (gap)) + " dB below your voice" : juce::String())
+                              + " (fan, hum, hiss or the room).\n\n"
+                              "Add a Denoiser in front of Studio Voice? It takes the noise out between and under the words, so the gate "
+                              "can stay gentle. Costs about 1.5 % of a CPU core and 10 ms latency (Low mode).",
+                          { { "Add Denoiser", dialog::Button::Role::primary }, { "No thanks", dialog::Button::Role::cancel } },
+                          [safe, ch = ch, &e = engine] (int r)
+                          {
+                              if (r != 0) return;
+                              if (! e.addVoiceDenoiser (ch) && safe != nullptr)
+                                  dialog::message (safe->getTopLevelComponent(), dialog::Kind::info, "No denoiser added",
+                                                   "This channel has no free denoiser (it can have " + juce::String (e.maxInstances (Fx::denoiser)) + ").");
+                          });
+        }
+        // Shown / folded or learned: the buttons change.
+        const bool shown = fx.showFx->isOn() && fx.learned->isOn();
+        if (shown != reset.isVisible()) resized();
+        const bool tweaked = engine.hasVoiceOffsets (ch);
+        reset.setAlpha (tweaked ? 1.0f : 0.4f);
+        reset.setEnabled (tweaked);
+
+        // No text line in operation (wish of the user 30.11.: tidier): while re-learning a progress bar, a failed learn
+        // briefly in warning colour; the measured leveling/compression and the last learn result live in tooltips.
+        if (fx.learnState != shownState) { shownState = fx.learnState; messageUntil = juce::Time::getMillisecondCounter() + 4000; }
+        juce::String t;
+        if (fx.learnState == VoiceFx::Learn::failed && juce::Time::getMillisecondCounter() < messageUntil) t = fx.learnMessage;
+        if (t != info) { info = t; repaint (infoArea + section.getPosition()); }
+        if (fx.learnMessage.isNotEmpty() && fx.learnMessage != micTipMessage)
+        {
+            micTipMessage = fx.learnMessage;
+            mic.setTooltip (kMicTip + juce::String ("\n\nLast: ") + micTipMessage);
+        }
+        if (! listening && fx.on->isOn() && fx.amount->get() > 0.0f)
+        {
+            // Measured values, not settings: the mean of the last second, renewed once per second.
+            sumLevel += fx.dsp.levelGain.load();
+            sumGr += fx.dsp.compGr.load();
+            if (++ticks >= 12)
+            {
+                auto db = [] (float v) { return (v >= 0.05f ? "+" : v <= -0.05f ? "-" : "") + juce::String (std::abs (v), 1) + " dB"; };
+                amount.setTooltip (kAmountTip + juce::String ("\n\nNow: leveling ") + db (sumLevel / (float) ticks)
+                                   + ", compression " + db (-sumGr / (float) ticks));
+                sumLevel = sumGr = 0.0f; ticks = 0;
+            }
+        }
+    }
+
+    static constexpr const char* kMicTip = "Learn the mic again: the noise floor (3 s of silence) or the voice (about 10 s of speech)";
+    static constexpr const char* kAmountTip = "How much studio sound: 0 % = untouched. EQ, gate, compression, leveling and saturation "
+                                              "all follow this one knob";
+    juce::String micTipMessage;
+
+    UiContext& ctx;
     Engine& engine;
     int ch;
     VoiceFx& fx;
@@ -1357,10 +1576,13 @@ private:
     Toggle on;
     Knob amount;
     ChoiceSegments profile;
-    BlockButton learn, split;
+    BlockButton reset, split;
+    Toggle showFx;
+    MicButton mic;
+    LearnGate gate;
     VoiceFx::Learn shownState = VoiceFx::Learn::idle;
     juce::uint32 messageUntil = 0;
-    juce::Rectangle<int> infoArea;
+    juce::Rectangle<int> infoArea, gateArea;
     juce::String info;
     juce::String shownLevel;           // "LEVEL ... COMP ...", renewed once per second
     float sumLevel = 0.0f, sumGr = 0.0f;
@@ -1458,7 +1680,7 @@ Section* buildVoiceUnit (BuiltUnit& u, UiContext& ctx, int channel, int k, juce:
 {
     auto v = std::make_unique<VoiceUnit> (ctx, channel, k, title);
     auto* sec = &v->getSection();
-    u.width = 270;
+    u.width = VoiceUnit::kBaseWidth;
     u.comp = std::move (v);
     return sec;
 }

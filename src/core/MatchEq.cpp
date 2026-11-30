@@ -93,11 +93,13 @@ void Analyzer::feed (const float* x, int n)
     {
         const float* f = pending.data() + used;
         double ms = 0.0;
-        for (int i = 0; i < kSize; ++i) { fftData[(size_t) i] = f[i] * window[(size_t) i]; ms += (double) f[i] * f[i]; }
+        float peak = 0.0f;
+        for (int i = 0; i < kSize; ++i) { fftData[(size_t) i] = f[i] * window[(size_t) i]; ms += (double) f[i] * f[i]; peak = juce::jmax (peak, std::abs (f[i])); }
         std::fill (fftData.begin() + kSize, fftData.end(), 0.0f);
         fft->performFrequencyOnlyForwardTransform (fftData.data(), true);
         Frame fr;
         fr.levelDb = (float) (10.0 * std::log10 (ms / kSize + 1.0e-20));
+        fr.peakDb = 20.0f * std::log10 (peak + 1.0e-10f);
         const double binHz = sr / kSize;
         for (int b = 0; b < kBands; ++b)
         {
@@ -140,6 +142,34 @@ float Analyzer::gateDb() const
     // on, a voice that keeps going) has no noise floor in it, its quietest frames are the signal itself - the noise rule
     // alone gated out everything (14.11., found in IR-Lab: "the file is almost silent" for a steady -18 dBFS recording).
     return juce::jmax (juce::jmin (noiseDb() + 12.0f, levelAt (0.9) - 20.0f), -60.0f);
+}
+
+Analyzer::Dynamics Analyzer::dynamics() const
+{
+    Dynamics d;
+    d.noiseDb = noiseDb();
+    const float gate = gateDb();
+    std::vector<float> lv, crest;
+    double pow = 0.0;
+    for (auto& f : frames)
+        if (f.levelDb > gate)
+        {
+            lv.push_back (f.levelDb);
+            crest.push_back (f.peakDb - f.levelDb);
+            pow += std::pow (10.0, f.levelDb / 10.0);
+        }
+    if (lv.size() < 20) return d;
+    auto at = [] (std::vector<float> v, double fraction)
+    {
+        const auto k = (long) juce::jlimit ((size_t) 0, v.size() - 1, (size_t) (fraction * (double) v.size()));
+        std::nth_element (v.begin(), v.begin() + k, v.end());
+        return v[(size_t) k];
+    };
+    d.speechDb = (float) (10.0 * std::log10 (pow / (double) lv.size()));
+    d.rangeDb = at (lv, 0.9) - at (lv, 0.1);
+    d.crestDb = at (crest, 0.5);
+    d.valid = true;
+    return d;
 }
 
 double Analyzer::activeSeconds() const

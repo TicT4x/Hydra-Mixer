@@ -20,6 +20,10 @@ std::unique_ptr<juce::XmlElement> copyBuiltin (const Engine&, int channel, Fx, i
 std::unique_ptr<juce::XmlElement> copyChain (const Engine&, int channel);
 /** Several blocks of a chain (slot indices, any order: they keep the chain's order) as a chain clip. */
 std::unique_ptr<juce::XmlElement> copyBlocks (const Engine&, int channel, std::vector<int> slots);
+/** A rack with its blocks (30.11.): a chain clip of them with rack="1" (the RACK element inside has name and macros). */
+std::unique_ptr<juce::XmlElement> copyRack (const Engine&, int channel, int rack);
+/** The clip is one rack (copyRack, rack presets). */
+bool isRack (const juce::XmlElement* clip);
 /** Number of blocks in a chain clip (or the CHAIN of a channel clip). */
 int numBlocks (const juce::XmlElement* clip);
 std::unique_ptr<juce::XmlElement> copyChannel (const Engine&, int channel);

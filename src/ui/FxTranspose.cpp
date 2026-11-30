@@ -41,10 +41,13 @@ TransposeStatus transposeStatus (const TransposeFx& t, bool longText)
     its probability, a box with how far the song is off A = 440 Hz, and the notes of the first and the second
     choice with their probabilities; notes heard while listening are filled, notes heard outside the first choice
     are listed below. Repaints only when something it shows changed. */
-class KeyDisplay final : public juce::Component
+class KeyDisplay final : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    explicit KeyDisplay (TransposeFx& t) : fx (t) {}
+    explicit KeyDisplay (TransposeFx& t) : fx (t)
+    {
+        setTooltip ("Play the song and press Find Key: the key, how sure it is, a second choice and how far the song is off A = 440 Hz show here");
+    }
 
     /** Called ~30 Hz by the window. */
     void update()
@@ -121,11 +124,7 @@ public:
 
         if (! known)
         {
-            g.setColour (theme::textFaint);
-            g.setFont (theme::font (12.0f));
-            g.drawFittedText ("Play the song and press Find Key: the key, how sure it is, a second choice and how far the song is off "
-                              "A = 440 Hz show here.", r.toNearestInt(), juce::Justification::centredLeft, 3, 1.0f);
-            return;
+            return;   // what shows here is in the tooltip
         }
 
         // First and second choice: name + probability, then their 7 notes (filled = heard).
@@ -274,8 +273,8 @@ public:
         const auto* ps = fx.live.load();
         const int samples = ps != nullptr ? ps->latencyFor (qn) : dsp::PitchShifter::latencyAt (rate, qn);
         const bool shifting = fx.on->isOn() && fx.ratio() != 1.0;
-        g.drawFittedText ("Latency while shifting: " + juce::String (juce::roundToInt (1000.0 * samples / rate)) + " ms"
-                              + (shifting ? juce::String() : "\nNow: 0 ms (no shift)"),
+        g.drawFittedText ("Latency " + juce::String (juce::roundToInt (1000.0 * samples / rate)) + " ms"
+                              + (shifting ? juce::String() : " (0 ms now)"),
                           latencyArea, juce::Justification::centredLeft, 2, 1.0f);
         const auto st = transposeStatus (fx, false);
         if (st.busy || fx.getState() == TransposeFx::State::noSignal)

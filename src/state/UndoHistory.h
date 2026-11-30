@@ -10,8 +10,14 @@ namespace hydra
 
     Runs on the message thread: watches the parameter versions (20 Hz) and groups changes into steps.
     A step ends when nothing changed for 0.4 s and no mouse button is held, so one fader drag = one step.
-    Names, devices and adding / removing channels are not covered. Edits that are more than values (effects removed
-    from a chain, 26.11.) come in as an Edit with their own undo / redo, in the same history. */
+
+    Everything that is not a parameter (30.11., wish of the user: "every action with mouse and keyboard can be undone,
+    also in future features, MIDI not") comes from a StateSource: a snapshot of the mixer (channels and whether they
+    exist, names, devices, effect chains with racks and plugins, effect data, MIDI map, hotkeys, scenes) taken when its
+    version changed. A step holds the snapshot before and after, next to its parameter changes; undo restores both.
+    New features keep their state in that snapshot (Session::stateXml) and bump something stateVersion() watches:
+    then they are undoable without more code. Edits that are more than values can still come in as an Edit with their
+    own undo / redo (effects removed from a chain, 26.11.). */
 class UndoHistory : private juce::Timer
 {
 public:
@@ -28,6 +34,19 @@ public:
     /** Forgets the history and takes the current values as the new starting point
         (after loading / importing a session). */
     void clear();
+
+    /** The mixer's state that is not parameters (Session): its version (cheap, polled at 20 Hz), a snapshot, and how
+        to go back to one (restore gets the snapshot to go to and the one that is current). */
+    struct StateSource
+    {
+        std::function<uint64_t()> version;
+        std::function<std::shared_ptr<juce::XmlElement>()> capture;
+        std::function<void (const juce::XmlElement& target, const juce::XmlElement& current)> restore;
+        std::function<juce::String (const juce::XmlElement& before, const juce::XmlElement& after)> describe;   // "Rename IN 1"
+    };
+    void setStateSource (StateSource);
+    /** Called after an undo / redo changed the state (not only parameters): views rebuild what they show. */
+    std::function<void()> onStateRestored;
 
     /** A channel was removed: its parameters were reset. Drops them from the history (an undo must not
         bring back values of a removed channel) and takes the reset values without recording a step. */
@@ -52,7 +71,8 @@ private:
     {
         std::vector<Change> changes;
         std::shared_ptr<Edit> edit;         // instead of changes
-        bool empty() const noexcept { return changes.empty() && edit == nullptr; }
+        std::shared_ptr<juce::XmlElement> stateBefore, stateAfter;   // the mixer's state (StateSource), if it changed
+        bool empty() const noexcept { return changes.empty() && edit == nullptr && stateBefore == nullptr; }
     };
 
     void timerCallback() override;
@@ -61,6 +81,13 @@ private:
     void apply (const Step&, bool useBefore);
     juce::String describe (const Step&) const;
     void resync();
+    void resyncState();
+    void restoreState (const std::shared_ptr<juce::XmlElement>& to);
+
+    StateSource source;
+    std::shared_ptr<juce::XmlElement> lastState;   // snapshot of the state as it is (after the last step)
+    uint64_t lastStateVersion = 0;
+    bool stateDirty = false;
 
     std::vector<Param*> tracked;           // stored parameters, fixed after construction
     std::vector<float> values;             // last known value per tracked parameter

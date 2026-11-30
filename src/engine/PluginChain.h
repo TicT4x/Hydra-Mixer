@@ -1,5 +1,6 @@
 #pragma once
 #include "Common.h"
+#include "core/Params.h"
 
 namespace hydra
 {
@@ -50,6 +51,23 @@ juce::String fxId (Fx);
 juce::String fxName (Fx);
 Fx fxFromId (const juce::String&);
 
+/** Effect racks (30.11., wish of the user, like Ableton's Audio Effect Rack): neighbouring blocks of a chain grouped
+    under a name, switched on / off together, folded, moved, copied and saved as a preset as one, with up to kMacros
+    macro knobs. A macro turns parameters of the rack's blocks (MacroLink, each with its own range). No nesting, no
+    parallel chains. A chain has up to kRacks of them; their on switch and macros are parameters ("in1.rack1.on",
+    "in1.rack1.m1"), so MIDI, scenes and undo work on them. */
+constexpr int kRacks = 4, kMacros = 8;
+
+/** A parameter of a block turned by a macro of its rack. key: the parameter's id after the effect's part (".thr" for
+    "in1.comp2.thr") so it survives another instance or channel; plugins: "@<parameter index>". lo / hi: normalised
+    value of the parameter at macro 0 / 100 % (hi < lo turns it the other way). */
+struct MacroLink
+{
+    int macro = 0;
+    juce::String key;
+    float lo = 0.0f, hi = 1.0f;
+};
+
 struct PluginSlot
 {
     Fx builtin = Fx::plugin;   // a built-in effect (instance == nullptr) or a plugin
@@ -62,6 +80,35 @@ struct PluginSlot
     bool instrument = false;   // makes its own sound (no audio input): the channel's source is MIDI
     std::atomic<uint64_t> dspTicks { 0 };               // processing time while profiling (DSP view)
     std::unique_ptr<juce::DocumentWindow> editorWindow; // UI only
+    /** Edits made in the plugin's own window (gestures that ended): undo takes a snapshot of its state then
+        (Session::stateVersion). Counted by watcher (any thread). */
+    std::atomic<uint32_t> edits { 0 };
+    struct EditWatcher final : juce::AudioProcessorListener
+    {
+        explicit EditWatcher (PluginSlot& s) : slot (s) {}
+        ~EditWatcher() override { if (slot.instance != nullptr) slot.instance->removeListener (this); }
+        void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
+        void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails&) override {}
+        void audioProcessorParameterChangeGestureEnd (juce::AudioProcessor*, int) override { slot.edits.fetch_add (1, std::memory_order_relaxed); }
+        PluginSlot& slot;
+    };
+    std::unique_ptr<EditWatcher> watcher;   // after instance: goes first
+    void watch() { if (instance != nullptr && watcher == nullptr) { watcher = std::make_unique<EditWatcher> (*this); instance->addListener (watcher.get()); } }
+    /** Identity of a plugin slot within this run (undo: a restored chain takes the same instance again, no reload). */
+    uint32_t uid = nextUid();
+    static uint32_t nextUid() noexcept { static std::atomic<uint32_t> n { 0 }; return ++n; }
+    int rack = -1;                                      // rack it belongs to (0..kRacks-1), -1 = none
+    std::vector<MacroLink> links;                       // its parameters turned by the rack's macros (message thread)
+};
+
+/** Name and look of a rack (message thread); its on switch and macros are parameters (Engine). */
+struct RackInfo
+{
+    juce::String name = "Rack";
+    bool folded = false;        // only the rack's header shows, its blocks are hidden
+    bool showMacros = true;     // the macro knobs next to the header
+    std::array<juce::String, kMacros> macroNames {};   // empty = "Macro n"
+    std::array<uint32_t, kMacros> seen {};             // macro versions applied last (Engine::updateRackMacros)
 };
 
 /** Ordered effect chain of a channel: plugins and built-in effects (Fx) in any order. Audio thread uses a
@@ -83,11 +130,25 @@ public:
         if (! tl.isLocked() || ! prepared) return false;
         for (auto& s : slots)
         {
+            if (rackOff (*s)) continue;
             if (s->isPlugin()) processPlugin (*s, l, r, n, timed);
             else               builtin (s->builtin, s->fxInstance);
         }
         return true;
     }
+
+    /** The slot sits in a rack that is switched off (any thread). */
+    bool rackOff (const PluginSlot& s) const noexcept
+    {
+        if (s.rack < 0) return false;
+        // A Studio Voice rack while Studio Voice is off or at amount 0: its blocks rest, its own block keeps listening.
+        if (rackHold[(size_t) s.rack].load (std::memory_order_relaxed) && s.builtin != Fx::voice) return true;
+        return rackOn[(size_t) s.rack] != nullptr && ! rackOn[(size_t) s.rack]->isOn();
+    }
+    /** Set by the Engine for a Studio Voice rack (any thread reads). */
+    std::array<std::atomic<bool>, kRacks> rackHold {};
+    /** Rack r is headed by Studio Voice (its first block): its blocks are Studio Voice's stages (message thread). */
+    bool isVoiceRack (int r) const noexcept;
 
     /** Audio thread. Calls fn (Fx, instance) for each built-in effect in chain order, plugins are skipped.
         False if the chain is being edited. */
@@ -97,9 +158,32 @@ public:
         const juce::SpinLock::ScopedTryLockType tl (lock);
         if (! tl.isLocked()) return false;
         for (auto& s : slots)
-            if (! s->isPlugin()) fn (s->builtin, s->fxInstance);
+            if (! s->isPlugin() && ! rackOff (*s)) fn (s->builtin, s->fxInstance);
         return true;
     }
+
+    //--------------------------------------------------------------------------
+    // Racks (message thread). The parameters are the Engine's (set once by it).
+    std::array<Param*, kRacks> rackOn {};
+    std::array<std::array<Param*, kMacros>, kRacks> rackMacro {};
+    std::array<RackInfo, kRacks> racks {};
+    /** Some block is in rack r. */
+    bool rackInUse (int r) const noexcept;
+    /** First rack no block is in, -1 if all are used. */
+    int freeRack() const noexcept;
+    /** First and last slot of rack r (-1 if empty). */
+    juce::Range<int> rackRange (int r) const noexcept;
+    /** Groups the blocks into a new rack (they are moved together behind the first of them, in chain order). Returns
+        the rack, -1 if all racks are used or nothing was given. Blocks of other racks leave those. */
+    int groupIntoRack (std::vector<int> slotIndices, const juce::String& name = "Rack");
+    /** The rack's blocks stay where they are, without the rack (its links are dropped). */
+    void ungroup (int r);
+    /** Puts slot i into rack r (-1 = out of any); its links are dropped if the rack changes. */
+    void setRack (int i, int r);
+    /** Moves count slots starting at from so that they start at to (index in the chain without them). */
+    void moveRange (int from, int count, int to);
+    /** Moves slot from to to and puts it into rack r (-1 = none) in one step. */
+    void move (int from, int to, int r);
 
     // Message thread
     /** Adds a plugin at index (-1 = at the end). */
@@ -136,8 +220,22 @@ public:
     PluginSlot* getSlot (int i) const noexcept { return juce::isPositiveAndBelow (i, (int) slots.size()) ? slots[(size_t) i].get() : nullptr; }
     int getTotalLatency() const;
 
+    /** Repaints views of the chain (bumps the version without a change), e.g. a block got wider. */
+    void touch() noexcept { version.fetch_add (1, std::memory_order_relaxed); }
+
+    /** CHAIN: its SLOTs (with rack="r" and LINKs) and a RACK per rack in use (name, folded, macro names; with the values
+        of its on switch and macros, so a clip carries them). */
     std::unique_ptr<juce::XmlElement> toXml() const;
+    /** RACK element of rack r (values of its parameters included). */
+    std::unique_ptr<juce::XmlElement> rackToXml (int r) const;
+    /** Name, look and parameter values of a RACK element onto rack r. */
+    void rackFromXml (int r, const juce::XmlElement&);
+    /** Rack and links of a SLOT element onto slot i (rack index mapped by rackMap: index in the element -> rack here). */
+    void slotRackFromXml (int i, const juce::XmlElement& slot, const std::array<int, kRacks>& rackMap);
     void fromXml (const juce::XmlElement& xml, PluginHost& host);
+    /** Undo (30.11.): the chain as xml says. Plugins whose uid is in pool are taken from there as they are (no reload,
+        their state stays); the others are made from their state in xml. */
+    void restoreFromXml (const juce::XmlElement& xml, PluginHost& host, std::map<uint32_t, std::unique_ptr<PluginSlot>>& pool);
     /** One slot as XML (SLOT: built-in effect or plugin with its state). */
     std::unique_ptr<juce::XmlElement> slotToXml (int index) const;
     /** Creates the plugin of a SLOT element at index (-1 = end). Built-in slots are not handled here (Engine).
@@ -147,7 +245,8 @@ public:
 private:
     void preparePlugin (juce::AudioPluginInstance& p);
     void processPlugin (PluginSlot&, float* l, float* r, int n, bool timed) noexcept;
-    void changed() noexcept;   // under the lock: updates builtinMask, bumps version
+    void changed() noexcept;   // under the lock: keeps racks in one piece, updates builtinMask, bumps version
+    void tidyRacks() noexcept; // part of changed()
 
     juce::SpinLock lock;
     std::atomic<uint64_t> builtinMask { 0 };

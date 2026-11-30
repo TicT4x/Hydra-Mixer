@@ -280,12 +280,66 @@ struct VoiceFx
     Param *pitch {};                                 // low end of the voice's pitch while learning (10th percentile, Hz;
                                                      // 0 = learned before 26.11.)
     std::array<Param*, match::kBands> mic {};        // the voice through this microphone (normalised dB)
+    /** What else "Learn my mic" heard (30.11.; dsp::StudioVoice::Match): pauses, speech level, spread, peaks over RMS,
+        rumble below the voice. */
+    Param *noise {}, *speech {}, *range {}, *crest {}, *rumble {};
+    Param* noisePeak {};   // peaks of the noise as the gate sees them ("in1.voice.npeak", -120 = not measured yet)
+    /** Its effects shown in the chain (30.11.): showFx = the block is unfolded; the offsets are the user's changes on
+        top of what Studio Voice chooses (dsp::VoiceOffsets; "in1.voice.o.*", 0 = none). */
+    Param* showFx {};
+    struct Offsets
+    {
+        Param* hpf {};
+        std::array<Param*, dsp::VoiceOffsets::kBands> gain {}, freq {}, q {};
+        Param *gateThr {}, *gateRange {}, *gateRelease {};
+        Param *compInput {}, *compThr {}, *compRatio {}, *compAttack {}, *compRelease {}, *compMakeup {};
+        Param *comp2Thr {}, *comp2Ratio {}, *comp2Attack {}, *comp2Release {};
+        Param *satDrive {}, *satWarmth {}, *satMix {}, *ceiling {};
+        std::vector<Param*> all() const;
+    } off;
+    /** The offsets now (any thread: atomic reads). */
+    dsp::VoiceOffsets offsets() const noexcept;
     dsp::StudioVoice dsp;
     int profileIndex() const noexcept { return juce::roundToInt (profile->get()); }
     float amountNorm() const noexcept { return amount->get() * 0.01f; }
+    /** What Studio Voice runs now, with the offsets (message thread: the shown stages, Split). */
+    dsp::VoiceDesign currentDesign() const noexcept { const auto o = offsets(); return dsp.current (profileIndex(), amountNorm(), &o); }
+
+    /** Its rack (30.11., wish of the user: "like a rack, the effects complete, Studio Voice working as before"):
+        Studio Voice heads a rack of real blocks (EQ, gate, compressor, the peak compressor of Radio / Singing,
+        saturation, limiter) and turns their settings with AMOUNT, the profile, the learned mic and what it measures
+        (Engine::updateVoiceRacks). What the user turns on them becomes an offset (off). Its own DSP then only measures;
+        without its rack (no free rack or instances) it runs the whole chain itself as before. */
+    std::atomic<bool> live { false };
+    std::atomic<int> measureEq { -1 };              // EQ instance after which it measures (-1: in its own block)
+    struct Driven
+    {
+        Param* p = nullptr;                          // the block's parameter it turns
+        Param* offset = nullptr;                     // the user's change on top (nullptr: none)
+        bool octaves = false;                        // offset in octaves (x 2^offset), else added
+        std::function<float (const dsp::VoiceDesign&)> value;   // its value in a design (NaN: not used now)
+        float last = std::numeric_limits<float>::quiet_NaN();   // what it was set to last
+    };
+    std::vector<Driven> driven;                      // message thread
+    int rack = -1;                                   // the rack it heads (-1: none)
+    uint64_t rolesKey = 0, structKey = 0;            // which blocks are its stages / what their fixed settings were made for
+    uint32_t buildFailedAt = 0;                      // chain version at which making its rack failed
+    bool buildFailed = false;
+    int structProfile = -1;                          // profile its blocks were made for (peak compressor or not)
 
     // Learning (message thread, except the ring and the flag the audio thread writes / reads).
-    enum class Learn { idle, listening, done, failed };
+    /** quiet: first the user says nothing for a few seconds (the noise floor for the gate, 30.11.), then listening
+        to speech. */
+    enum class Learn { idle, quiet, listening, done, failed };
+    std::vector<float> quietLevels;                  // levels (dB) of short pieces heard while quiet
+    std::vector<float> quietPeaks;                   // their peaks as the gate's detector sees them (dB)
+    float quietEnv = 0.0f;                           // that detector
+    bool denoiserAsked = false;                      // offered once per learning
+    double quietSeconds = 0.0;
+    float quietProgress = 0.0f;                      // 0..1 of the quiet part
+    float quietNoiseDb = -120.0f;                    // what the quiet part measured (-120: none)
+    /** Learning found noise and the channel has no denoiser: the block offers one (the UI asks once and clears it). */
+    bool suggestDenoiser = false;
     std::atomic<bool> listening { false };           // audio thread pushes the channel's input into ring
     SpscAudioRing ring;                              // allocated when learning starts
     match::Analyzer analyzer;
@@ -534,6 +588,17 @@ class Engine : private juce::AudioIODeviceCallback,
                private juce::Timer,
                public juce::ChangeBroadcaster
 {
+    /** Turns the parameters linked to rack macros (50 Hz: a macro on a MIDI fader should move its targets smoothly;
+        the 10 Hz engine timer would step). */
+    bool makeVoiceRack (int channel);
+    void bindVoiceStages (int channel, VoiceFx&);
+    void releaseVoiceRack (int channel, VoiceFx&);
+    struct MacroTimer final : juce::Timer
+    {
+        std::function<void()> tick;
+        void timerCallback() override { if (tick) tick(); }
+    } macroTimer;
+    uint32_t macroChangeSeen = ~0u;
 public:
     Engine();
     ~Engine() override;
@@ -814,10 +879,41 @@ public:
     /** Studio Voice "Learn my mic": listens to the channel until about 8 s of speech were heard (gives up after 40 s),
         then keeps the spectrum and fits the EQ. Message thread. cancel stops listening, forget drops what was learned. */
     void startVoiceLearn (int channel);
+    /** Step 1 of learning (30.11., wish of the user: two buttons, "noise floor" and "the voice"): 3 s of silence. */
+    void startNoiseLearn (int channel);
     void cancelVoiceLearn (int channel);
     void forgetVoiceLearn (int channel);
+    /** A denoiser in front of Studio Voice (after learning found noise); the learned noise floor goes down with it.
+        False if there is no free one. */
+    bool addVoiceDenoiser (int channel);
     /** Learning and fitting of all Studio Voices (Engine timer; tests call it directly). */
     void updateVoices();
+    /** Studio Voice racks (VoiceFx::live, 30.11.): makes the rack of a Studio Voice that has none yet, keeps its
+        peak compressor in step with the profile and turns its blocks (50 Hz timer; tests call it directly). */
+    void updateVoiceRacks();
+    /** p is turned by a Studio Voice: the user's offset on it goes back to 0 (the value Studio Voice chooses).
+        False if p is not turned by one. */
+    bool resetDrivenOffset (Param& p);
+    /** Studio Voice of the channel: all the user's changes on its blocks go (every knob where AMOUNT puts it). */
+    void resetVoiceOffsets (int channel);
+    bool hasVoiceOffsets (int channel) const;
+
+    //--------------------------------------------------------------------------
+    // Effect racks (PluginChain::racks, 30.11.). Message thread.
+    /** Turns the parameters linked to macros that moved since the last call (50 Hz timer; tests call it directly).
+        Only does work after a parameter changed. force: apply every link (a link was just made). */
+    void updateRackMacros (bool force = false);
+    /** The parameter a link of slot i turns (built-in effects; nullptr for plugins and keys that do not exist). */
+    Param* linkTarget (int channel, int slotIndex, const juce::String& key) const;
+    /** Slot of the channel's chain whose built-in effect owns p and the link key of p (".thr"); -1 if none. */
+    int slotOfParam (int channel, const Param& p, juce::String* key = nullptr) const;
+    /** Links p (a parameter of a block in a rack) to macro m of that rack; the macro is set so that nothing jumps if it
+        has no links yet. Returns false if p is not in a rack's block. */
+    bool linkToMacro (int channel, const Param& p, int macro);
+    /** Links parameter index of the plugin in slot i to macro m of its rack. */
+    bool linkPluginToMacro (int channel, int slotIndex, int paramIndex, int macro);
+    /** Display name of a link ("Comp 2: Threshold", "Pro-Q 3: Gain 1"). */
+    juce::String linkName (int channel, int slotIndex, const MacroLink&) const;
     /** Match function of the EQs (ParamEq::matchData): designs a new filter when the curve changed, switches it off
         when the match is off or incomplete, frees old filters. Engine timer; the EQ window calls it more often while
         its knobs move. */

@@ -11,7 +11,7 @@ bool same (float a, float b) noexcept { return std::abs (a - b) <= 1.0e-4f * juc
 bool SceneBank::captures (const Param& p)
 {
     // Whether a channel exists is the layout, not a scene setting.
-    return p.persistent && ! p.project && ! p.id.endsWith (".active");
+    return p.persistent && ! p.project && ! p.driven && ! p.id.endsWith (".active");   // driven: Studio Voice sets it (its offset is in the scene)
 }
 
 SceneBank::SceneBank (Engine& e) : engine (e)

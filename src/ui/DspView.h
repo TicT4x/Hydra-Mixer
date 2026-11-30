@@ -50,6 +50,7 @@ private:
 
     void timerCallback() override;
     void measure();
+    void fitWindow();
     void frame (double timestamp);   // display frame: bars glide to the measurement
     Reading read() const;
 
@@ -60,6 +61,7 @@ private:
     juce::String summary, hotspots;
     double totalTarget = 0, totalShown = 0, totalLabel = 0, peakLoad = 0, peakShown = 0, peakLabel = 0;
     double lastLabelTime = 0;   // ms
+    bool fitted = false;      // window width fitted to the table once it is on screen
     FrameClock clock;
     VBlank vblank { this, [this] (double t) { frame (t); } };
 };

@@ -51,6 +51,16 @@ public:
 
     static bool isSessionFile (const juce::File& f);
 
+    /** Undo of everything that is not a parameter (30.11., UndoHistory::StateSource): channels and whether they
+        exist, names, devices, icons, effect chains (racks, plugins with their state), effect data, MIDI map, hotkeys,
+        scenes. stateVersion changes whenever any of it changes (cheap: polled at 20 Hz). restoreState goes from
+        current to target, touching only what differs (plugins are kept as they are, found by their uid). */
+    uint64_t stateVersion() const;
+    std::shared_ptr<juce::XmlElement> stateXml() const;
+    void restoreState (const juce::XmlElement& target, const juce::XmlElement& current);
+    /** What changed between two states, for the undo message ("Rename IN 1", "Effects of H2 (+1 more)"). */
+    static juce::String describeChange (const juce::XmlElement& before, const juce::XmlElement& after);
+
     /** Application preferences (window / system tray), stored with the session. */
     struct AppPrefs
     {

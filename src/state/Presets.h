@@ -6,6 +6,7 @@
     A preset is a clip (state/ChannelClipboard.h: what="fx" or "chain") in a file <name>.hydrapreset with the
     attribute preset="<name>". Files live in %APPDATA%\HydraMixer\Presets:
         Chains\<name>.hydrapreset                 effect chains
+        Racks\<name>.hydrapreset                  effect racks (a chain clip with rack="1", 30.11.)
         <fx id>\<name>.hydrapreset                built-in effects ("eq", "gate", "comp" ...)
         VST3\<vendor>\<plugin>\<name>.hydrapreset plugins (with their state)
     Users may copy files in there themselves; the list notices that (rescans at most every 2 s).
@@ -19,6 +20,7 @@ struct Preset
     juce::File file;
     juce::String name;
     bool chain = false;
+    bool rack = false;            // a chain preset that is one effect rack
     Fx fx = Fx::plugin;           // effect preset: the built-in effect, or Fx::plugin
     juce::String plugin, vendor;  // plugin presets: name and vendor of the plugin
     int blocks = 0;               // chain presets: number of blocks
@@ -36,7 +38,8 @@ void invalidate();
 
 std::vector<Preset> forFx (Fx);
 std::vector<Preset> forPlugin (const juce::PluginDescription&);
-std::vector<Preset> chains();
+std::vector<Preset> chains();   // without the racks
+std::vector<Preset> racks();
 
 /** The clip of a preset (nullptr if the file is gone or unreadable). */
 std::unique_ptr<juce::XmlElement> load (const Preset&);

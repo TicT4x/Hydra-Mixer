@@ -43,7 +43,7 @@ Fx builtinOf (const juce::XmlElement& clip)
 juce::File dirFor (const juce::XmlElement& clip)
 {
     const auto w = clip::whatOf (&clip);
-    if (w == clip::What::chain) return rootDir().getChildFile ("Chains");
+    if (w == clip::What::chain) return rootDir().getChildFile (clip::isRack (&clip) ? "Racks" : "Chains");
     if (w != clip::What::fx) return {};
     if (const auto f = builtinOf (clip); f != Fx::plugin) return rootDir().getChildFile (fxId (f));
     juce::PluginDescription d;
@@ -60,6 +60,7 @@ bool readPreset (const juce::File& f, Preset& p)
     p.file = f;
     p.name = xml->getStringAttribute ("preset", f.getFileNameWithoutExtension());
     p.chain = w == clip::What::chain;
+    p.rack = clip::isRack (xml.get());
     p.blocks = clip::numBlocks (xml.get());
     if (! p.chain)
     {
@@ -114,7 +115,7 @@ void changed()
 
 juce::String Preset::describe() const
 {
-    if (chain) return "effect chain, " + juce::String (blocks) + (blocks == 1 ? " effect" : " effects");
+    if (chain) return juce::String (rack ? "effect rack, " : "effect chain, ") + juce::String (blocks) + (blocks == 1 ? " effect" : " effects");
     return (fx == Fx::plugin ? plugin : fxName (fx)) + " preset";
 }
 
@@ -160,7 +161,15 @@ std::vector<Preset> chains()
 {
     std::vector<Preset> out;
     for (auto& p : all())
-        if (p.chain) out.push_back (p);
+        if (p.chain && ! p.rack) out.push_back (p);
+    return out;
+}
+
+std::vector<Preset> racks()
+{
+    std::vector<Preset> out;
+    for (auto& p : all())
+        if (p.rack) out.push_back (p);
     return out;
 }
 

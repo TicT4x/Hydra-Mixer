@@ -380,8 +380,7 @@ void SceneSidebar::paint (juce::Graphics& g)
     {
         g.setColour (theme::textFaint);
         g.setFont (theme::font (12.0f));
-        g.drawFittedText ("No scenes yet.\n\nSet up the mixer, then press \"+ New\" to keep these settings as a scene. "
-                          "Click a scene to recall it.",
+        g.drawFittedText ("No scenes yet",
                           listArea.reduced (14, 10), juce::Justification::topLeft, 6, 0.9f);
     }
 

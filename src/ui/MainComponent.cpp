@@ -570,6 +570,22 @@ MainComponent::MainComponent (Engine& engine, MidiMapper& midi, Hotkeys& hotkeys
     : ctx { engine, midi, hotkeys, &session }, undo (engine.params), top (ctx), strips (ctx), inspector (ctx)
 {
     ctx.undo = &undo;
+    // Everything that is not a parameter is undoable through snapshots of the session (30.11.).
+    undo.setStateSource ({ [&session] { return session.stateVersion(); },
+                           [&session] { return session.stateXml(); },
+                           [&session] (const juce::XmlElement& to, const juce::XmlElement& now) { session.restoreState (to, now); },
+                           [] (const juce::XmlElement& a, const juce::XmlElement& b) { return Session::describeChange (a, b); } });
+    undo.onStateRestored = [this]
+    {
+        // Chains, channels, names may be different: everything that shows them is built anew (now, before a paint
+        // could reach a plugin that is gone).
+        deviceWindow.reset();
+        rebuildStrips();
+        inspector.reload();
+        refreshAll();
+        top.update();
+        if (onChannelsChanged) onChannelsChanged();
+    };
     appComponent = this;
     setOpaque (true);
     ctx.select = [this] (int i) { select (i); };
@@ -895,7 +911,7 @@ void MainComponent::removeChannelCore (int sel)
         if (ctx.midi.hasMapping (p)) ctx.midi.removeMappingsFor (p);
         if (ctx.hotkeys.getKeyFor (p).isValid()) ctx.hotkeys.remove (p);
     }
-    undo.forget (reset);
+    // Removing a channel is one undo step (30.11.): its reset values, its chain, name, device, MIDI / hotkeys.
 }
 
 void MainComponent::cutChannel (int sel)
@@ -952,7 +968,6 @@ void MainComponent::duplicateChannel (int sel)
     {
         ctx.midi.remapParams (plan);
         ctx.hotkeys.remapParams (plan);
-        undo.clear();
         target = sel + 1;   // the copy now sits in the slot after the original
         auto used = order;
         std::sort (used.begin(), used.end());
@@ -1137,7 +1152,7 @@ void MainComponent::applyReorder (const std::array<std::vector<int>, 3>& order, 
             ctx.hotkeys.remapParams (plan);
         }
     }
-    undo.clear(); // the values moved between channels: undo must not move them back one by one
+    // Undoable since 30.11.: the moved values are parameter changes, names / devices / chains / MIDI are the state.
     deviceWindow.reset(); // its channel number may now belong to another channel
 
     const int sel = newIndex (ctx.selected);

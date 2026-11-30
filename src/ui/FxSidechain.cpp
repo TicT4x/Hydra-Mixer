@@ -147,7 +147,7 @@ public:
         {
             g.setColour (theme::textDim);
             g.setFont (theme::font (big ? 12.0f : 10.5f));
-            g.drawFittedText ("Choose the channel to make room for", getLocalBounds().reduced (6), juce::Justification::centred, 2);
+            g.drawFittedText ("No key channel", getLocalBounds().reduced (6), juce::Justification::centred, 1);
         }
     }
 

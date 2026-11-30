@@ -228,17 +228,39 @@ std::unique_ptr<juce::XmlElement> copyBlocks (const Engine& e, int ch, std::vect
     const auto prefix = prefixOf (ch);
     const auto& chain = chainOf (e, ch);
     auto* c = xml->createNewChildElement ("CHAIN");
+    std::array<bool, kRacks> racks {};
     for (int i : slots)
     {
         auto* s = chain.getSlot (i);
         if (s == nullptr) continue;
         c->addChildElement (chain.slotToXml (i).release());
+        if (s->rack >= 0) racks[(size_t) s->rack] = true;
         if (! s->isPlugin()) addFxData (e, ch, s->builtin, s->fxInstance, *c->getChildElement (c->getNumChildElements() - 1));
         if (! s->isPlugin())
             for (auto* p : e.fxParams (ch, s->builtin, s->fxInstance))
                 addParam (*xml, p->id.substring (prefix.length()), p->get());
     }
+    // The racks the blocks are in (name, macros): pasted, they become racks again.
+    for (int r = 0; r < kRacks; ++r)
+        if (racks[(size_t) r]) c->addChildElement (chain.rackToXml (r).release());
     return xml;
+}
+
+std::unique_ptr<juce::XmlElement> copyRack (const Engine& e, int ch, int rack)
+{
+    const auto& chain = chainOf (e, ch);
+    const auto range = chain.rackRange (rack);
+    if (range.getStart() < 0) return nullptr;
+    std::vector<int> slots;
+    for (int i = range.getStart(); i <= range.getEnd(); ++i) slots.push_back (i);
+    auto xml = copyBlocks (e, ch, slots);
+    xml->setAttribute ("rack", true);
+    return xml;
+}
+
+bool isRack (const juce::XmlElement* clip)
+{
+    return clip != nullptr && whatOf (clip) == What::chain && clip->getBoolAttribute ("rack");
 }
 
 int numBlocks (const juce::XmlElement* clip)
@@ -247,7 +269,10 @@ int numBlocks (const juce::XmlElement* clip)
     if (w == What::fx) return slotOf (clip) != nullptr ? 1 : 0;
     if (w != What::chain && w != What::channel) return 0;
     auto* c = clip->getChildByName ("CHAIN");
-    return c != nullptr ? c->getNumChildElements() : 0;
+    int n = 0;
+    if (c != nullptr)
+        for (auto* x : c->getChildWithTagNameIterator ("SLOT")) { juce::ignoreUnused (x); ++n; }
+    return n;
 }
 
 std::unique_ptr<juce::XmlElement> copyChannel (const Engine& e, int ch)
@@ -353,6 +378,29 @@ int insertBlocks (Engine& e, int ch, const juce::XmlElement& clip, int index)
     if (c == nullptr) return 0;
     auto& chain = e.chainFor (ch);
     int at = index < 0 || index > chain.size() ? chain.size() : index, done = 0;
+    // Racks of the clip become new racks here (the first free ones). Pasted into a rack, the blocks join it instead
+    // (racks do not nest).
+    int host = -1;
+    if (at > 0 && at < chain.size())
+        if (auto *a = chain.getSlot (at - 1), *b = chain.getSlot (at); a->rack >= 0 && a->rack == b->rack) host = a->rack;
+    std::array<int, kRacks> rackMap;
+    rackMap.fill (-1);
+    if (host < 0)
+    {
+        std::array<bool, kRacks> taken {};
+        for (int r = 0; r < kRacks; ++r) taken[(size_t) r] = chain.rackInUse (r);
+        for (auto* x : c->getChildWithTagNameIterator ("RACK"))
+        {
+            const int from = x->getIntAttribute ("index", -1);
+            if (! juce::isPositiveAndBelow (from, kRacks)) continue;
+            int r = 0;
+            while (r < kRacks && taken[(size_t) r]) ++r;
+            if (r >= kRacks) break;   // all racks used: the blocks come without one
+            taken[(size_t) r] = true;
+            rackMap[(size_t) from] = r;
+            chain.rackFromXml (r, *x);
+        }
+    }
     for (auto* slot : c->getChildWithTagNameIterator ("SLOT"))
     {
         // One block as an fx clip: a plugin as it is, a built-in effect with its parameters relative to its
@@ -374,8 +422,15 @@ int insertBlocks (Engine& e, int ch, const juce::XmlElement& clip, int index)
                     addParam (*one, id.substring (part.length()), (float) x->getDoubleAttribute ("v"));
             }
         }
-        if (insertBlock (e, ch, *one, at)) { ++at; ++done; }
+        if (insertBlock (e, ch, *one, at))
+        {
+            if (host >= 0) chain.setRack (at, host);
+            else if (slot->hasAttribute ("rack")) chain.slotRackFromXml (at, *slot, rackMap);
+            ++at;
+            ++done;
+        }
     }
+    e.updateRackMacros (true);
     return done;
 }
 
@@ -479,6 +534,23 @@ int restoreBlocks (Engine& e, int ch, Removed& r)
     if (c == nullptr) return 0;
     auto& chain = e.chainFor (ch);
     const auto prefix = prefixOf (ch);
+    // Their racks come back under the same number (with name and macros, unless part of the rack is still there).
+    std::array<int, kRacks> rackMap;
+    rackMap.fill (-1);
+    {
+        std::array<bool, kRacks> taken {};
+        for (int k = 0; k < kRacks; ++k) taken[(size_t) k] = chain.rackInUse (k);
+        for (auto* x : c->getChildWithTagNameIterator ("RACK"))
+        {
+            const int from = x->getIntAttribute ("index", -1);
+            if (! juce::isPositiveAndBelow (from, kRacks)) continue;
+            if (taken[(size_t) from]) { rackMap[(size_t) from] = from; continue; }   // part of it is still there
+            rackMap[(size_t) from] = from;
+            taken[(size_t) from] = true;
+            chain.rackFromXml (from, *x);
+        }
+    }
+    auto putInRack = [&] (int at, const juce::XmlElement& slot) { if (slot.hasAttribute ("rack")) chain.slotRackFromXml (at, slot, rackMap); };
     int j = 0, done = 0;
     for (auto* slot : c->getChildWithTagNameIterator ("SLOT"))
     {
@@ -488,7 +560,7 @@ int restoreBlocks (Engine& e, int ch, Removed& r)
         if (! slot->hasAttribute ("builtin"))
         {
             place = chain.insertPluginFromXml (*slot, e.pluginHost, at) ? at : -1;
-            if (place >= 0) ++done;
+            if (place >= 0) { putInRack (at, *slot); ++done; }
             continue;
         }
         const auto f = fxFromId (slot->getStringAttribute ("builtin"));
@@ -509,9 +581,11 @@ int restoreBlocks (Engine& e, int ch, Removed& r)
                     p->set ((float) x->getDoubleAttribute ("v", p->get()));
         }
         chain.addBuiltin (f, k, at);
+        putInRack (at, *slot);
         place = at;
         ++done;
     }
+    e.updateRackMacros (true);
     e.sendChangeMessage();
     return done;
 }

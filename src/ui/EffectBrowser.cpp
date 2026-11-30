@@ -30,18 +30,18 @@ juce::Colour fxColour (Fx f)
     }
 }
 
-/** The kind of channel an effect is made for, if that matters (every effect goes on every channel). */
+/** A line about an effect for its tooltip (what it is for, where it belongs). */
 juce::String placesOf (Fx f)
 {
     switch (f)
     {
-        case Fx::stems:      return "for inputs";
-        case Fx::correction: return "for H outputs";
-        case Fx::headphone:  return "for headphone outputs";
-        case Fx::voice:      return "one knob for a studio voice";
-        case Fx::sidechain:  return "makes room for another channel";
-        case Fx::reverb:     return "room, hall, plate";
-        case Fx::deesser:    return "tames sharp 's' sounds";
+        case Fx::stems:      return "Splits music into vocals, drums, bass and the rest. Made for inputs.";
+        case Fx::correction: return "Corrects speakers and room. Made for hardware outputs.";
+        case Fx::headphone:  return "Makes headphones sound neutral or like others. Made for headphone outputs.";
+        case Fx::voice:      return "One knob for a studio voice.";
+        case Fx::sidechain:  return "Makes room for another channel.";
+        case Fx::reverb:     return "Room, hall, plate.";
+        case Fx::deesser:    return "Tames sharp 's' sounds.";
         default:             return {};
     }
 }
@@ -95,6 +95,7 @@ juce::var preset (const presets::Preset& p)
     o->setProperty ("file", p.file.getFullPathName());
     o->setProperty ("name", p.name);
     o->setProperty ("chain", p.chain);
+    o->setProperty ("rack", p.rack);
     o->setProperty ("fx", p.chain || p.fx == Fx::plugin ? juce::String() : fxId (p.fx));
     return juce::var (o);
 }
@@ -333,8 +334,11 @@ public:
     Row (EffectBrowser& b, Entry en) : owner (b), entry (std::move (en))
     {
         if (! entry.drag.isVoid()) setMouseCursor (juce::MouseCursor::DraggingHandCursor);
-        if (entry.type == Entry::Type::builtin)
-            setTooltip ("Drag onto a channel or into the effect chain. Double-click: add to the selected channel."
+        if (entry.type == Entry::Type::info)
+            setTooltip (entry.sub);
+        else if (entry.type == Entry::Type::builtin)
+            setTooltip ((entry.sub.isNotEmpty() ? entry.sub + "\n" : juce::String())
+                        + "Drag onto a channel or into the effect chain. Double-click: add to the selected channel."
                         + juce::String (entry.expandable ? " Click: show its presets." : ""));
         else if (entry.type == Entry::Type::preset)
             setTooltip (entry.preset.describe() + ". Drag onto a channel or into the effect chain; double-click: add to the selected channel. Right-click: rename, delete, export.");
@@ -348,15 +352,15 @@ public:
         if (entry.type == Entry::Type::header)
         {
             g.setColour (theme::textFaint);
-            g.setFont (theme::font (10.5f, true));
+            g.setFont (theme::font (11.5f, true));
             g.drawText (entry.text, r.reduced (10.0f, 0.0f).withTrimmedTop (6.0f), juce::Justification::centredLeft);
             return;
         }
         if (entry.type == Entry::Type::info)
         {
             g.setColour (theme::textFaint);
-            g.setFont (theme::font (11.0f));
-            g.drawFittedText (entry.text, r.reduced (12.0f, 2.0f).toNearestInt(), juce::Justification::centredLeft, 2, 0.9f);
+            g.setFont (theme::font (12.5f));
+            g.drawFittedText (entry.text, r.reduced (12.0f, 2.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.9f);
             return;
         }
         if (hover)
@@ -364,7 +368,7 @@ public:
             g.setColour (theme::raised.withAlpha (0.8f));
             g.fillRoundedRectangle (r.reduced (4.0f, 1.0f), 5.0f);
         }
-        auto x = 10.0f + (float) entry.depth * 14.0f;
+        auto x = 10.0f + (float) entry.depth * 16.0f;
         const float cy = r.getCentreY();
         if (entry.expandable)
         {
@@ -378,18 +382,19 @@ public:
         if (entry.type == Entry::Type::builtin || entry.type == Entry::Type::plugin)
         {
             g.setColour (entry.colour);
-            g.fillRoundedRectangle (x, cy - 4.0f, 8.0f, 8.0f, 2.0f);
-            x += 14.0f;
+            g.fillRoundedRectangle (x, cy - 4.5f, 9.0f, 9.0f, 2.0f);
+            x += 16.0f;
         }
         else if (entry.type == Entry::Type::preset)
         {
             g.setColour (entry.colour.withAlpha (0.8f));
-            g.drawEllipse (x + 1.0f, cy - 3.0f, 6.0f, 6.0f, 1.2f);
-            x += 14.0f;
+            g.drawEllipse (x + 1.0f, cy - 3.5f, 7.0f, 7.0f, 1.3f);
+            x += 16.0f;
         }
         const bool bold = entry.type == Entry::Type::builtin || entry.type == Entry::Type::vendor;
-        auto f = theme::font (12.5f, bold);
-        const int subW = entry.sub.isEmpty() ? 0 : juce::GlyphArrangement::getStringWidthInt (theme::font (10.5f), entry.sub) + 10;
+        auto f = theme::font (14.0f, bold);
+        const bool showSub = entry.type != Entry::Type::builtin;   // built-in: its line is in the tooltip
+        const int subW = ! showSub || entry.sub.isEmpty() ? 0 : juce::GlyphArrangement::getStringWidthInt (theme::font (12.0f), entry.sub) + 10;
         g.setColour (entry.type == Entry::Type::vendor ? theme::textDim : theme::text);
         g.setFont (f);
         g.drawFittedText (entry.text, juce::Rectangle<float> (x, 0.0f, r.getWidth() - x - (float) subW - 8.0f, r.getHeight()).toNearestInt(),
@@ -397,7 +402,7 @@ public:
         if (subW > 0)
         {
             g.setColour (theme::textFaint);
-            g.setFont (theme::font (10.5f));
+            g.setFont (theme::font (12.0f));
             g.drawText (entry.sub, r.withTrimmedRight (10.0f), juce::Justification::centredRight);
         }
     }
@@ -509,7 +514,7 @@ public:
 EffectBrowser::EffectBrowser (UiContext& c) : ctx (c)
 {
     search.setTextToShowWhenEmpty ("Search", theme::textFaint);
-    search.setFont (theme::font (13.0f));
+    search.setFont (theme::font (14.0f));
     search.setColour (juce::TextEditor::backgroundColourId, theme::bg);
     search.setColour (juce::TextEditor::textColourId, theme::text);
     search.setColour (juce::TextEditor::outlineColourId, theme::outline);
@@ -559,7 +564,7 @@ std::vector<EffectBrowser::Entry> EffectBrowser::makeEntries() const
     auto matches = [&filter] (const juce::String& s) { return filter.isEmpty() || s.toLowerCase().contains (filter); };
     std::vector<Entry> out;
     auto header = [&out] (const juce::String& t) { Entry e; e.type = T::header; e.text = t; out.push_back (e); };
-    auto info = [&out] (const juce::String& t) { Entry e; e.type = T::info; e.text = t; out.push_back (e); };
+    auto info = [&out] (const juce::String& t, const juce::String& tip) { Entry e; e.type = T::info; e.text = t; e.sub = tip; out.push_back (e); };
     auto presetRows = [&] (const std::vector<presets::Preset>& ps, int depth, juce::Colour c, bool all)
     {
         for (auto& p : ps)
@@ -651,14 +656,21 @@ std::vector<EffectBrowser::Entry> EffectBrowser::makeEntries() const
         vendorRows (instruments, "ivendor:");
     }
     header ("VST3 PLUGINS");
-    if (byVendor.empty()) info ("No plugins yet: Settings > Plugins scans for VST3 plugins.");
+    if (byVendor.empty()) info ("No plugins yet", "Settings > Plugins scans for VST3 plugins.");
     vendorRows (byVendor, "vendor:");
+
+    header ("EFFECT RACKS");
+    const auto rs = presets::racks();
+    bool anyRack = false;
+    for (auto& p : rs) anyRack |= matches (p.name);
+    if (rs.empty()) info ("None yet", "Save one: select effects, right-click > Group into a rack, then the rack's menu > Save rack as preset.");
+    else if (anyRack) presetRows (rs, 0, theme::fx, false);
 
     header ("EFFECT CHAINS");
     const auto cs = presets::chains();
     bool anyChain = false;
     for (auto& p : cs) anyChain |= matches (p.name);
-    if (cs.empty()) info ("Save one: right-click the empty space of an effect chain > Save chain as preset.");
+    if (cs.empty()) info ("None yet", "Save one: right-click the empty space of an effect chain > Save chain as preset.");
     else if (anyChain) presetRows (cs, 0, theme::fx, false);
     return out;
 }
@@ -713,17 +725,17 @@ void EffectBrowser::paint (juce::Graphics& g)
     g.setColour (theme::panel);
     g.fillRoundedRectangle (r, 10.0f);
     g.setColour (theme::text);
-    g.setFont (theme::font (13.0f, true));
-    g.drawText ("Effects", getLocalBounds().reduced (14, 8).removeFromTop (22), juce::Justification::centredLeft);
+    g.setFont (theme::font (15.0f, true));
+    g.drawText ("Effects", getLocalBounds().reduced (14, 8).removeFromTop (26), juce::Justification::centredLeft);
 }
 
 void EffectBrowser::resized()
 {
     auto r = getLocalBounds().reduced (8, 6);
-    auto top = r.removeFromTop (26);
+    auto top = r.removeFromTop (28);
     menuChip.setBounds (top.removeFromRight (34));
     r.removeFromTop (6);
-    search.setBounds (r.removeFromTop (28));
+    search.setBounds (r.removeFromTop (30));
     r.removeFromTop (6);
     view.setBounds (r);
     int y = 0;
@@ -731,7 +743,7 @@ void EffectBrowser::resized()
     for (auto& row : rows)
     {
         const auto t = row->entry.type;
-        const int h = t == Entry::Type::header ? 26 : t == Entry::Type::info ? 36 : 24;
+        const int h = t == Entry::Type::header ? 30 : 28;
         row->setBounds (0, y, w, h);
         y += h;
     }
@@ -760,7 +772,7 @@ void BrowserTab::paint (juce::Graphics& g)
     g.fillPath (p);
     juce::Graphics::ScopedSaveState s (g);
     g.addTransform (juce::AffineTransform::rotation (-juce::MathConstants<float>::halfPi, cx, r.getCentreY()));
-    g.setFont (theme::font (11.0f, true));
+    g.setFont (theme::font (12.0f, true));
     const auto rot = juce::Rectangle<float> (r.getHeight(), r.getWidth()).withCentre (r.getCentre());
     g.drawText (label, rot, juce::Justification::centred);
 }

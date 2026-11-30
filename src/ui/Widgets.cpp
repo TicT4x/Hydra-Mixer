@@ -152,13 +152,7 @@ void ParamControl::editValueAsText (juce::Rectangle<int> area)
     ed.setColour (juce::TextEditor::focusedOutlineColourId, theme::accentIn);
     ed.setColour (juce::TextEditor::highlightColourId, theme::accentIn.withAlpha (0.4f));
 
-    // Plain number to type over ("2.50k" for 2.5 kHz, "-inf" for a closed fader)
-    const auto v = param.get();
-    juce::String txt;
-    if (param.unit == " Hz" && v >= 1000.0f) txt = juce::String (v / 1000.0f, 2) + "k";
-    else if (param.unit == " dB" && v <= param.range.start + 0.001f && param.range.start <= -60.0f) txt = "-inf";
-    else txt = param.toText().upToFirstOccurrenceOf (" ", false, false);
-    ed.setText (txt, false);
+    ed.setText (textForEditing(), false);
     ed.setBounds (area.expanded (2, 1).constrainedWithin (getLocalBounds()));
     addAndMakeVisible (ed);
     ed.selectAll();
@@ -175,12 +169,21 @@ void ParamControl::editValueAsText (juce::Rectangle<int> area)
     ed.onFocusLost = [finish] { finish (true); };
 }
 
+juce::String ParamControl::textForEditing() const
+{
+    // Plain number to type over ("2.50k" for 2.5 kHz, "-inf" for a closed fader)
+    const auto v = param.get();
+    if (param.unit == " Hz" && v >= 1000.0f) return juce::String (v / 1000.0f, 2) + "k";
+    if (param.unit == " dB" && v <= param.range.start + 0.001f && param.range.start <= -60.0f) return "-inf";
+    return param.toText().upToFirstOccurrenceOf (" ", false, false);
+}
+
 void ParamControl::closeValueEditor (bool apply)
 {
     if (valueEditor == nullptr) return;
     const auto text = valueEditor->getText();
     valueEditor.reset();
-    if (apply) setParamFromText (param, text);
+    if (apply) applyTypedText (text);
     repaint();
 }
 
@@ -241,7 +244,8 @@ void ParamControl::mouseUp (const juce::MouseEvent& e)   { if (! swallowGesture)
 
 void ParamControl::mouseDoubleClick (const juce::MouseEvent& e)
 {
-    if (! ctx.learnMode && ! e.mods.isPopupMenu() && param.type == ParamType::Continuous)
+    // A knob Studio Voice turns: back to its value (the user's offset goes), not to the parameter's default.
+    if (! ctx.learnMode && ! e.mods.isPopupMenu() && param.type == ParamType::Continuous && ! ctx.engine.resetDrivenOffset (param))
         param.reset();
 }
 
@@ -304,7 +308,10 @@ void ParamControl::showMenu()
         m.addSubMenu ("MIDI Range (calibrate)", range);
     }
     m.addSeparator();
-    m.addItem (3, "Reset to Default", param.get() != param.defaultValue);
+    if (param.driven) m.addItem (3, "Back to Studio Voice's value");
+    else m.addItem (3, "Reset to Default", param.get() != param.defaultValue);
+    if (ctx.paramMenu) ctx.paramMenu (param, m);
+    if (extraMenu) { m.addSeparator(); extraMenu (m); }
 
     juce::Component::SafePointer<ParamControl> safe (this);
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [safe] (int r)
@@ -313,7 +320,7 @@ void ParamControl::showMenu()
         auto& self = *safe;
         if (r == 1) self.ctx.midi.armParam (self.armed ? nullptr : &self.param);
         if (r == 2) self.ctx.midi.removeMappingsFor (&self.param);
-        if (r == 3) self.param.reset();
+        if (r == 3 && ! self.ctx.engine.resetDrivenOffset (self.param)) self.param.reset();
         const float cur = self.param.getNormalised();
         if (r == 10) self.ctx.midi.setRangeForParam (&self.param, -1.0f, cur);
         if (r == 11) self.ctx.midi.setRangeForParam (&self.param, cur, -1.0f);
@@ -541,6 +548,7 @@ void Knob::press (const juce::MouseEvent& e)
         return;
     }
     dragStartNorm = param.getNormalised();
+    if (isLive()) { dragStartLive = liveValue(); dragStartOffset = param.get(); }
     dragging = true;
 }
 
@@ -549,7 +557,55 @@ void Knob::drag (const juce::MouseEvent& e)
     if (! dragging) return;
     const float sens = e.mods.isShiftDown() ? 0.0015f : 0.006f;
     const float d = (float) (-e.getDistanceFromDragStartY() + e.getDistanceFromDragStartX()) * sens;
+    if (isLive())
+    {
+        // The shown value follows the mouse on its own scale; the parameter is the offset that puts it there.
+        const float target = live.range.convertFrom0to1 (juce::jlimit (0.0f, 1.0f, live.range.convertTo0to1 (juce::jlimit (live.range.start, live.range.end, dragStartLive)) + d));
+        const float off = live.octaves ? dragStartOffset + std::log2 (juce::jmax (1.0e-6f, target) / juce::jmax (1.0e-6f, dragStartLive))
+                                       : dragStartOffset + (target - dragStartLive);
+        param.set (off);
+        return;
+    }
     param.setNormalised (dragStartNorm + d);
+}
+
+float Knob::offsetFor (float v) const
+{
+    const float now = liveValue(), off = param.get();
+    return live.octaves ? off + std::log2 (juce::jmax (1.0e-6f, v) / juce::jmax (1.0e-6f, now)) : off + (v - now);
+}
+
+juce::String Knob::textForEditing() const
+{
+    if (! isLive()) return ParamControl::textForEditing();
+    const float v = liveValue();
+    if (live.unit == " Hz" && v >= 1000.0f) return juce::String (v / 1000.0f, 2) + "k";
+    return Param::format (v, live.unit).upToFirstOccurrenceOf (" ", false, false);
+}
+
+void Knob::applyTypedText (const juce::String& text)
+{
+    if (! isLive()) { ParamControl::applyTypedText (text); return; }
+    auto t = text.trim().toLowerCase();
+    const auto number = t.retainCharacters ("0123456789.,-+").replaceCharacter (',', '.');
+    if (! number.containsAnyOf ("0123456789")) return;
+    float v = number.getFloatValue();
+    const auto unit = t.trimCharactersAtStart ("0123456789.,-+ ");
+    if (live.unit == " Hz" && unit.startsWith ("k")) v *= 1000.0f;
+    if (live.unit == " ms" && unit.startsWith ("s")) v *= 1000.0f;
+    param.set (offsetFor (juce::jlimit (live.range.start, live.range.end, v)));
+}
+
+void Knob::pollParams()
+{
+    ParamControl::pollParams();
+    if (! isLive()) return;
+    // The shown value moves with what it follows (Studio Voice's AMOUNT, the measured leveling): repaint on a visible change.
+    const float v = liveValue();
+    if (std::abs (live.range.convertTo0to1 (juce::jlimit (live.range.start, live.range.end, v))
+                  - live.range.convertTo0to1 (juce::jlimit (live.range.start, live.range.end, shownLive))) > 0.002f
+        || Param::format (v, live.unit) != Param::format (shownLive, live.unit))
+        repaint();
 }
 
 void Knob::setGlow (float v)
@@ -576,10 +632,12 @@ void Knob::paint (juce::Graphics& g)
     const float rad = size * 0.5f;
 
     constexpr float a0 = -2.35619f, a1 = 2.35619f;
-    const float norm = param.getNormalised();
+    const auto& shownRange = isLive() ? live.range : param.range;
+    if (isLive()) shownLive = liveValue();
+    const float norm = isLive() ? shownRange.convertTo0to1 (juce::jlimit (shownRange.start, shownRange.end, shownLive)) : param.getNormalised();
     const float ang = a0 + norm * (a1 - a0);
-    const bool bipolar = param.range.start < 0.0f && param.range.end > 0.0f;
-    const float startAng = bipolar ? a0 + param.range.convertTo0to1 (0.0f) * (a1 - a0) : a0;
+    const bool bipolar = shownRange.start < 0.0f && shownRange.end > 0.0f;
+    const float startAng = bipolar ? a0 + shownRange.convertTo0to1 (0.0f) * (a1 - a0) : a0;
 
     juce::Path bgArc, valArc;
     bgArc.addCentredArc (c.x, c.y, rad - 2.0f, rad - 2.0f, 0.0f, a0, a1, true);
@@ -608,18 +666,27 @@ void Knob::paint (juce::Graphics& g)
     const juce::Point<float> tip (c.x + std::sin (ang) * (inner - 2.0f), c.y - std::cos (ang) * (inner - 2.0f));
     g.drawLine ({ c.getPointOnCircumference (inner * 0.25f, ang), tip }, 2.0f);
 
+    // Live knob with an offset: a dot on the rim says "changed from what it follows".
+    const bool edited = isLive() && std::abs (param.get() - param.defaultValue) > 1.0e-4f;
+    if (edited)
+    {
+        g.setColour (accent);
+        g.fillEllipse (juce::Rectangle<float> (5.0f, 5.0f).withCentre ({ k.getRight() - 2.5f, k.getY() + 2.5f }));
+    }
+
     if (isEditingText()) return;
+    const auto valueText = isLive() ? Param::format (shownLive, live.unit) : param.toText();
     if (alwaysShowValue)
     {
         // Plain text like in the EQ block; it can be clicked to type a value.
         g.setFont (theme::font (10.5f));
-        g.setColour (hover || dragging ? theme::text : theme::textDim);
-        g.drawText (param.toText(), textArea, juce::Justification::centred);
+        g.setColour (edited ? accent : hover || dragging ? theme::text : theme::textDim);
+        g.drawText (valueText, textArea, juce::Justification::centred);
         return;
     }
     g.setFont (theme::font (10.5f));
     g.setColour (hover || dragging ? theme::text : theme::textDim);
-    g.drawText (hover || dragging ? param.toText() : label, textArea, juce::Justification::centred);
+    g.drawText (hover || dragging ? valueText : label, textArea, juce::Justification::centred);
 }
 
 //==============================================================================

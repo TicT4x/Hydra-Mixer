@@ -1,4 +1,5 @@
 #include "FxUnits.h"
+#include <set>
 
 // The effect chain of a channel in the inspector (FxRack), plugin blocks, the builder of the built-in blocks and
 // the block picture the effect browser drags.
@@ -147,6 +148,187 @@ private:
     Plate plate { *this };
 };
 
+/** Colour of a rack's header, macros and "+": neutral grey like the frame (not the channel's colour). */
+inline juce::Colour rackColour() { return theme::textDim; }
+
+/** Small square button with a symbol drawn by a function (rack header: fold, menu). */
+struct SymbolButton final : juce::Component, juce::SettableTooltipClient
+{
+    std::function<void (juce::Graphics&, juce::Rectangle<float>, juce::Colour)> draw;
+    std::function<void()> onClick;
+    bool hover = false;
+    SymbolButton() { setMouseCursor (juce::MouseCursor::PointingHandCursor); }
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (1.0f);
+        if (hover) { g.setColour (theme::raised); g.fillRoundedRectangle (r, 4.0f); }
+        if (draw) draw (g, r, hover ? theme::text : theme::textDim);
+    }
+    void mouseUp (const juce::MouseEvent& e) override { if (e.mouseWasClicked() && ! e.mods.isPopupMenu() && onClick) onClick(); }
+    void mouseEnter (const juce::MouseEvent&) override { hover = true; repaint(); }
+    void mouseExit (const juce::MouseEvent&) override  { hover = false; repaint(); }
+};
+
+/** Head of an effect rack in the chain (30.11.): grip + name (drag the rack, double-click: rename), ON for all its
+    blocks, fold, menu, and its macro knobs (4 x 2). The frame around the rack's blocks is drawn by the chain's row. */
+class RackHead final : public juce::Component
+{
+public:
+    RackHead (UiContext& c, int ch, PluginChain& pc, int r, juce::Colour col)
+        : ctx (c), channel (ch), chain (pc), rack (r), colour (col),
+          on (c, *pc.rackOn[(size_t) r], "ON", col)
+    {
+        const auto& info = chain.racks[(size_t) rack];
+        addAndMakeVisible (grip);
+        grip.setTooltip ("Drag to move the whole rack. Double-click the name to rename it. Right-click: rack menu");
+        addAndMakeVisible (on);
+        on.setTooltip ("Switch every effect of this rack on / off");
+        fold.draw = [this] (juce::Graphics& g, juce::Rectangle<float> rr, juce::Colour cc)
+        {
+            const bool folded = chain.racks[(size_t) rack].folded;
+            const auto m = rr.getCentre();
+            juce::Path p;
+            if (folded) { p.startNewSubPath (m.x - 2.5f, m.y - 4.5f); p.lineTo (m.x + 2.5f, m.y); p.lineTo (m.x - 2.5f, m.y + 4.5f); }
+            else        { p.startNewSubPath (m.x + 2.5f, m.y - 4.5f); p.lineTo (m.x - 2.5f, m.y); p.lineTo (m.x + 2.5f, m.y + 4.5f); }
+            g.setColour (cc);
+            g.strokePath (p, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        };
+        fold.setTooltip (info.folded ? "Show the rack's effects" : "Fold the rack: only its header and macros stay");
+        addAndMakeVisible (fold);
+        menu.draw = [] (juce::Graphics& g, juce::Rectangle<float> rr, juce::Colour cc)
+        {
+            g.setColour (cc);
+            for (int k = -1; k <= 1; ++k) g.fillEllipse (juce::Rectangle<float> (3.0f, 3.0f).withCentre (rr.getCentre().translated (4.5f * (float) k, 0.0f)));
+        };
+        menu.setTooltip ("Rack menu: rename, macros, save as preset, ungroup ...");
+        addAndMakeVisible (menu);
+        if (info.showMacros)
+            for (int m = 0; m < kMacros; ++m)
+            {
+                auto k = std::make_unique<Knob> (c, *pc.rackMacro[(size_t) r][(size_t) m], macroName (m), col);
+                k->tooltipText = [this, m] { return macroTip (m); };
+                k->extraMenu = [this, m] (juce::PopupMenu& pm) { if (macroMenu) macroMenu (m, pm); };
+                addAndMakeVisible (*k);
+                knobs.push_back (std::move (k));
+            }
+        refreshKnobs();
+    }
+
+    static int widthFor (const RackInfo& info) { return info.showMacros ? 178 : 170; }
+
+    juce::String macroName (int m) const
+    {
+        const auto& n = chain.racks[(size_t) rack].macroNames[(size_t) m];
+        return n.isNotEmpty() ? n : "Macro " + juce::String (m + 1);
+    }
+
+    /** Macros without links are drawn faint. */
+    void refreshKnobs()
+    {
+        for (int m = 0; m < (int) knobs.size(); ++m)
+            knobs[(size_t) m]->setAlpha (numLinks (m) > 0 ? 1.0f : 0.45f);
+    }
+
+    int numLinks (int m) const
+    {
+        int n = 0;
+        for (int i = 0; i < chain.size(); ++i)
+            if (auto* s = chain.getSlot (i); s->rack == rack)
+                for (auto& l : s->links) n += l.macro == m ? 1 : 0;
+        return n;
+    }
+
+    juce::String macroTip (int m) const
+    {
+        juce::StringArray lines;
+        lines.add (macroName (m) + " of " + chain.racks[(size_t) rack].name);
+        for (int i = 0; i < chain.size(); ++i)
+            if (auto* s = chain.getSlot (i); s->rack == rack)
+                for (auto& l : s->links)
+                    if (l.macro == m) lines.add ("turns " + ctx.engine.linkName (channel, i, l));
+        if (lines.size() == 1) lines.add ("Turns nothing yet: right-click a knob of an effect in this rack > Map to macro");
+        return lines.joinIntoString ("\n");
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (3.0f);
+        auto title = r.reduced (8.0f, 6.0f).removeFromTop (16.0f);
+        drawGrip (g, title.removeFromLeft (12.0f).withSizeKeepingCentre (8.0f, 13.0f).translated (0.0f, 1.0f));
+        title.removeFromLeft (4.0f);
+        title.setRight ((float) fold.getX() - 2.0f);
+        g.setColour (theme::text);
+        g.setFont (theme::font (12.0f, true));
+        g.drawFittedText (chain.racks[(size_t) rack].name.toUpperCase(), title.toNearestInt(), juce::Justification::centredLeft, 1, 0.8f);
+        auto sub = r.reduced (8.0f, 0.0f).withTrimmedTop (26.0f).removeFromTop (14.0f);
+        g.setColour (theme::textFaint);
+        g.setFont (theme::font (9.5f, true));
+        const auto range = chain.rackRange (rack);
+        const int n = range.getStart() < 0 ? 0 : range.getLength() + 1;
+        g.drawText (juce::String ("RACK  ") + juce::String (juce::CharPointer_UTF8 ("\xc2\xb7")) + "  " + juce::String (n) + (n == 1 ? " EFFECT" : " EFFECTS"),
+                    sub, juce::Justification::centredLeft);
+        if (! knobs.empty()) return;
+        // Without macros: the rack's effects by name (a folded rack shows what is in it).
+        auto list = r.reduced (8.0f, 0.0f).withTrimmedTop (46.0f);
+        g.setFont (theme::font (11.0f));
+        for (int i = range.getStart(); i >= 0 && i <= range.getEnd() && list.getHeight() >= 16.0f; ++i)
+        {
+            auto* s = chain.getSlot (i);
+            const auto name = s->isPlugin() ? s->instance->getName()
+                                            : fxName (s->builtin) + (s->fxInstance > 0 ? " " + juce::String (s->fxInstance + 1) : juce::String());
+            g.setColour (chain.rackOff (*s) ? theme::textFaint : theme::textDim);
+            g.drawFittedText (name, list.removeFromTop (16.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.8f);
+        }
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (8, 6);
+        auto top = r.removeFromTop (20);
+        menu.setBounds (top.removeFromRight (20));
+        top.removeFromRight (2);
+        if (theme::deep()) on.setBounds (top.removeFromRight (40));
+        else on.setBounds (top.removeFromRight (34).reduced (0, 1));
+        top.removeFromRight (2);
+        fold.setBounds (top.removeFromRight (18));
+        grip.setBounds (getLocalBounds().withHeight (28).withRight (fold.getX() - 2));
+        r.removeFromTop (18);
+        if (knobs.empty()) return;
+        const int rows = 2, cols = 4;
+        const int cw = r.getWidth() / cols, rh = juce::jmin (64, r.getHeight() / rows);
+        auto grid = r.withHeight (rh * rows).withY (r.getY() + juce::jmax (0, (r.getHeight() - rh * rows) / 2));
+        for (int m = 0; m < (int) knobs.size(); ++m)
+            knobs[(size_t) m]->setBounds (grid.getX() + (m % cols) * cw, grid.getY() + (m / cols) * rh, cw, rh);
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override { if (e.mods.isPopupMenu() && grip.onMenu) grip.onMenu(); }
+
+    UiContext& ctx;
+    int channel;
+    PluginChain& chain;
+    int rack;
+    juce::Colour colour;
+    DragGrip grip;
+    Toggle on;
+    SymbolButton fold, menu;
+    std::vector<std::unique_ptr<Knob>> knobs;
+    std::function<void (int, juce::PopupMenu&)> macroMenu;
+};
+
+/** Right edge of a rack's frame with a "+" that adds an effect at the end of the rack. */
+class RackEnd final : public juce::Component
+{
+public:
+    explicit RackEnd (juce::Colour c) : plus (c)
+    {
+        plus.setTooltip ("Add an effect at the end of this rack");
+        addAndMakeVisible (plus);
+    }
+    void resized() override { plus.setBounds (getLocalBounds().withSizeKeepingCentre (getWidth() - 4, 30)); }
+    PlusButton plus;
+    static constexpr int kWidth = 26;
+};
+
 /** The effect chain of a channel (inspector): plugins and built-in effects side by side in processing order.
     Every block can be moved (drag its header / card); right-click a block: copy, cut, paste, duplicate,
     delete; right-click the empty space: copy / paste the whole chain, add effects. The row scrolls sideways.
@@ -183,10 +365,12 @@ public:
                            "drag a header or a card to move it, or drag effects and presets in from the effect browser (right edge).\n\n"
                            "Click a block to select it, Ctrl+click / Shift+click for several: Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+D, Delete. "
                            "Right-click a block: copy, cut, paste, duplicate, delete, presets. Right-click the empty space: the whole chain, chain presets.");
-        row.paintOver = [this] (juce::Graphics& g) { paintSelection (g); };
+        row.paintOver = [this] (juce::Graphics& g) { paintVoiceStripes (g); paintSelection (g); };
         row.paintBehind = [this] (juce::Graphics& g) { paintGlow (g); };
         row.addMouseListener (this, true);
         setWantsKeyboardFocus (true);
+        // Racks' frames are drawn by the row between the moving blocks: redrawn while they glide.
+        animator.onFrame = [this] { for (auto& u : units) if (u.kind == Unit::Kind::head) { row.repaint(); break; } };
         rebuild();
         startTimerHz (20);
     }
@@ -198,6 +382,17 @@ public:
     void mouseDown (const juce::MouseEvent& e) override
     {
         if (e.mods.isPopupMenu()) return;   // the block menu selects (showBlockMenu)
+        if (const int r = rackHeadAt (e); r >= 0)
+        {
+            // The rack's header: selects all its blocks (Ctrl+C copies the rack, Del deletes it ...).
+            const auto range = chain.rackRange (r);
+            selection.clear();
+            for (int k = range.getStart(); k >= 0 && k <= range.getEnd(); ++k) selection.push_back (k);
+            anchor = range.getStart();
+            showSelection();
+            if (e.eventComponent != nullptr && ! e.eventComponent->getWantsKeyboardFocus()) grabKeyboardFocus();
+            return;
+        }
         const int i = unitAt (e);
         if (i < 0)
         {
@@ -239,6 +434,12 @@ public:
         if (cmd && (code == 'V' || code == 'v')) { pasteAfterSelection(); return true; }
         if (selection.empty())
             return false;
+        if (cmd && (code == 'G' || code == 'g'))
+        {
+            if (k.getModifiers().isShiftDown()) ungroupSelection();
+            else groupSelection();
+            return true;
+        }
         if (cmd && (code == 'C' || code == 'c')) { copySelection(); return true; }
         if (cmd && (code == 'X' || code == 'x')) { copySelection(); deleteSelection(); return true; }
         if (cmd && (code == 'D' || code == 'd')) { duplicateSelection(); return true; }
@@ -256,12 +457,7 @@ public:
         // Like moving a block in the chain: the blocks make room (animated) where the dragged one's left edge is
         // nearest to a place. The picture hangs at the mouse by its header (fxdrag::kGrab).
         const int left = d.localPosition.x - view.getX() + view.getViewPositionX() - fxdrag::kGrabX;
-        int target = 0, cx = 0, best = std::abs (left);
-        for (int i = 0; i < (int) units.size(); ++i)
-        {
-            cx += units[(size_t) i].width + kGap;
-            if (std::abs (left - cx) < best) { best = std::abs (left - cx); target = i + 1; }
-        }
+        const int target = nearestPlace (placesExcept ({}), left, false);
         dropAllowed = fxdrag::canAdd (ctx.engine, channel, d.description);
         const int w = juce::jmax (60, (int) d.description.getProperty ("width", 160));
         const int want = dropAllowed ? target : -2;   // -2: not allowed here, no room is made (grey line instead)
@@ -286,14 +482,17 @@ public:
         const int place = externalDrop;
         externalDrop = -1;
         if (place < 0) { layoutUnits (true); row.repaint(); return; }
-        const int at = juce::isPositiveAndBelow (place, (int) units.size()) ? units[(size_t) place].slot : chain.size();
+        const auto places = placesExcept ({});
+        if (! juce::isPositiveAndBelow (place, (int) places.size())) { layoutUnits (true); row.repaint(); return; }
+        const int at = places[(size_t) place].slot, rack = places[(size_t) place].rack;
         const int from = juce::jmax (0, dropLeft);
         juce::Component::SafePointer<FxRack> safe (this);
         // Keeps the gap open until the new block is there; it then glides from where it was let go into it.
         externalDrop = place;
-        fxdrag::add (ctx, channel, d.description, at, this, [safe, from] (int first, int n)
+        fxdrag::add (ctx, channel, d.description, at, this, [safe, from, rack] (int first, int n)
         {
             if (safe == nullptr) return;
+            safe->joinRack (first, n, rack);
             safe->externalDrop = -1;
             safe->selection.clear();
             for (int k = 0; k < n; ++k) safe->selection.push_back (first + k);
@@ -313,58 +512,172 @@ public:
 
     void updateMeters() { for (auto& u : units) if (u.tick) u.tick(); }
 
+    /** A block (unit index) or a rack (its head's unit index: the whole rack moves) follows the mouse. */
     void unitDragged (int index, int x)
     {
-        auto& u = units[(size_t) index];
+        dragUnits = unitsMovedWith (index);
+        int w = 0;
+        for (int i : dragUnits) w += units[(size_t) i].width + kGap;
+        dragWidth = juce::jmax (0, w - kGap);
         const int total = contentWidth (false);
+        auto& u = units[(size_t) index];
         animator.forget (*u.comp);
-        u.comp->setTopLeftPosition (juce::jlimit (0, juce::jmax (0, total - u.width), x), 0);
-        // Drop slot: the place whose position is nearest to the dragged block's left edge. (Comparing centres
-        // made the first place unreachable for a block wider than its neighbour: its centre can't get past it.)
-        const int left = u.comp->getX();
-        int target = 0, cx = 0, best = std::abs (left);
-        int slot = 0;
-        for (int i = 0; i < (int) units.size(); ++i)
+        const int left = juce::jlimit (0, juce::jmax (0, total - dragWidth), x);
+        int dx = 0;
+        for (int i : dragUnits)
         {
-            if (i == index) continue;
-            cx += units[(size_t) i].width + kGap;
-            ++slot;
-            if (std::abs (left - cx) < best) { best = std::abs (left - cx); target = slot; }
+            auto& d = units[(size_t) i];
+            if (! d.shown) continue;
+            animator.forget (*d.comp);
+            d.comp->setTopLeftPosition (left + dx, 0);
+            d.comp->toFront (false);
+            dx += d.width + kGap;
         }
+        // Drop place: the one nearest to the dragged block's left edge (comparing centres made the first place
+        // unreachable for a block wider than its neighbour). A rack can only go between racks, not into one.
+        const int target = nearestPlace (placesExcept (dragUnits), left, u.kind == Unit::Kind::head);
         if (dragIndex != index || dropIndex != target)
         {
             dragIndex = index;
             dropIndex = target;
             layoutUnits (true);
         }
-        view.autoScroll (u.comp->getX() - view.getViewPositionX() + u.width / 2, 10, 30, 8);
+        row.repaint();
+        view.autoScroll (left - view.getViewPositionX() + juce::jmin (dragWidth, 200) / 2, 10, 30, 8);
     }
 
     void unitDropped (int index)
     {
-        const int to = dropIndex;
+        const int place = dropIndex;
+        const auto moved = dragUnits;
+        const auto places = placesExcept (moved);
         const int droppedAt = juce::isPositiveAndBelow (index, (int) units.size()) ? units[(size_t) index].comp->getX() : 0;
         dragIndex = dropIndex = -1;
-        if (to < 0 || to == index)
+        dragUnits.clear();
+        dragWidth = 0;
+        if (! juce::isPositiveAndBelow (place, (int) places.size()) || ! juce::isPositiveAndBelow (index, (int) units.size()))
         {
             layoutUnits (true);
             return;
         }
-        // Rebuilding destroys the unit whose mouse handler called us: do it afterwards. The moved block
-        // then glides from where it was let go into its place.
-        later ([index, to, droppedAt] (FxRack& r) { r.chain.move (index, to); r.landAt = to; r.landFromX = droppedAt; r.selection = { to }; r.anchor = to; });
+        const auto p = places[(size_t) place];
+        const auto& u = units[(size_t) index];
+        // Rebuilding destroys the unit whose mouse handler called us: do it afterwards. The moved block then glides
+        // from where it was let go into its place.
+        if (u.kind == Unit::Kind::head)
+        {
+            const auto range = chain.rackRange (u.rack);
+            const int count = range.getLength() + 1, first = range.getStart();
+            if (first < 0 || p.slot == first || p.slot == range.getEnd() + 1) { layoutUnits (true); return; }
+            const int to = p.slot > first ? p.slot - count : p.slot;
+            later ([first, count, to] (FxRack& r)
+            {
+                r.chain.moveRange (first, count, to);
+                r.selection.clear();
+                for (int k = 0; k < count; ++k) r.selection.push_back (to + k);
+                r.anchor = to;
+            });
+            return;
+        }
+        const int from = u.slot;
+        const int to = p.slot > from ? p.slot - 1 : p.slot;
+        if (to == from && p.rack == u.rack) { layoutUnits (true); return; }
+        const int rack = p.rack;
+        later ([from, to, rack, droppedAt] (FxRack& r) { r.chain.move (from, to, rack); r.landAt = to; r.landFromX = droppedAt; r.selection = { to }; r.anchor = to; });
     }
 
 private:
     struct Unit
     {
+        /** A block of the chain, or the header / right edge of a rack (30.11.). */
+        enum class Kind { block, head, end };
+        Kind kind = Kind::block;
         std::unique_ptr<juce::Component> comp;
         int width = 0;
-        int slot = 0;           // index in the chain
+        int slot = -1;          // block: index in the chain
+        int rack = -1;          // the rack it is in (head / end: theirs)
+        bool shown = true;      // false: a block of a folded rack
+        bool leaving = false;   // folded away just now: still slides into the header and fades out
+        const PluginSlot* ptr = nullptr;   // block / Studio Voice header: its slot (fold animation finds it again)
         float alpha = 1.0f;     // dimmed while the block is off or the chain is bypassed
         std::function<void()> tick;
         Section* section = nullptr;     // built-in effect: its card (drawn selected); plugins: card below
     };
+
+    /** A place between the shown units where something can be put: its position (without a gap), the chain index it
+        means and the rack it is in (-1: none). */
+    struct Place { int x = 0, slot = 0, rack = -1; };
+
+    /** The places between the shown units, leaving out the units in skip (being dragged). */
+    std::vector<Place> placesExcept (const std::vector<int>& skip) const
+    {
+        std::vector<int> vis;
+        for (int i = 0; i < (int) units.size(); ++i)
+            if (units[(size_t) i].shown && std::find (skip.begin(), skip.end(), i) == skip.end()) vis.push_back (i);
+        std::vector<Place> out;
+        int x = 0;
+        for (size_t q = 0; q <= vis.size(); ++q)
+        {
+            const Unit* prev = q > 0 ? &units[(size_t) vis[q - 1]] : nullptr;
+            const Unit* next = q < vis.size() ? &units[(size_t) vis[q]] : nullptr;
+            Place p;
+            p.x = x;
+            p.rack = prev != nullptr && prev->kind != Unit::Kind::end ? prev->rack : -1;   // after a header or a rack's block: inside
+            if (next == nullptr) p.slot = chain.size();
+            else if (next->kind == Unit::Kind::block) p.slot = next->slot;
+            else if (next->kind == Unit::Kind::head) p.slot = chain.rackRange (next->rack).getStart();
+            else p.slot = chain.rackRange (next->rack).getEnd() + 1;
+            out.push_back (p);
+            if (next != nullptr) x += next->width + kGap;
+        }
+        return out;
+    }
+
+    /** Index of the place nearest to x; outsideRacks: only places that are not in a rack. */
+    static int nearestPlace (const std::vector<Place>& places, int x, bool outsideRacks)
+    {
+        int best = -1, dist = std::numeric_limits<int>::max();
+        for (int q = 0; q < (int) places.size(); ++q)
+        {
+            if (outsideRacks && places[(size_t) q].rack >= 0) continue;
+            if (std::abs (x - places[(size_t) q].x) < dist) { dist = std::abs (x - places[(size_t) q].x); best = q; }
+        }
+        return juce::jmax (0, best);
+    }
+
+    /** Units that move with unit i: a rack's header takes all of its rack along. */
+    std::vector<int> unitsMovedWith (int i) const
+    {
+        if (! juce::isPositiveAndBelow (i, (int) units.size())) return {};
+        if (units[(size_t) i].kind != Unit::Kind::head) return { i };
+        std::vector<int> out;
+        for (int k = 0; k < (int) units.size(); ++k)
+            if (units[(size_t) k].rack == units[(size_t) i].rack) out.push_back (k);
+        return out;
+    }
+
+    bool isDragged (int i) const { return std::find (dragUnits.begin(), dragUnits.end(), i) != dragUnits.end(); }
+
+    int rackHeadAt (const juce::MouseEvent& e)
+    {
+        const auto p = e.getEventRelativeTo (&row).getPosition();
+        for (auto& u : units)
+            if (u.kind == Unit::Kind::head && u.comp->getBounds().contains (p))
+            {
+                // Not on its macro knobs or buttons (they handle the click themselves).
+                for (auto* c = e.eventComponent; c != nullptr && c != u.comp.get(); c = c->getParentComponent())
+                    if (dynamic_cast<ParamControl*> (c) != nullptr || dynamic_cast<SymbolButton*> (c) != nullptr) return -1;
+                return u.rack;
+            }
+        return -1;
+    }
+
+    /** Blocks first..first+n-1 (just added) go into rack r (-1: nothing to do). */
+    void joinRack (int first, int n, int r)
+    {
+        if (r < 0) return;
+        for (int k = 0; k < n; ++k) chain.setRack (first + k, r);
+    }
 
     /** The row behind the blocks: a right-click on empty space opens the chain menu. Draws the selection
         and the drop line over the blocks. */
@@ -381,7 +694,7 @@ private:
     {
         const auto p = e.getEventRelativeTo (&row).getPosition();
         for (auto& u : units)
-            if (u.comp->getBounds().contains (p)) return u.slot;
+            if (u.kind == Unit::Kind::block && u.shown && u.comp->getBounds().contains (p)) return u.slot;
         return -1;
     }
 
@@ -394,9 +707,55 @@ private:
         return v;
     }
 
+    /** Frames of the racks (from the header to the right edge, behind their blocks). */
+    void paintRackFrames (juce::Graphics& g)
+    {
+        for (auto& h : units)
+        {
+            if (h.kind != Unit::Kind::head) continue;
+            const Unit* end = nullptr;
+            for (auto& e : units) if (e.kind == Unit::Kind::end && e.rack == h.rack) end = &e;
+            if (end == nullptr) continue;
+            const float x0 = (float) h.comp->getX() + 1.0f, x1 = (float) end->comp->getRight() - 1.0f;
+            const bool off = chain.rackOff (*chain.getSlot (juce::jmax (0, chain.rackRange (h.rack).getStart())));
+            const auto r = juce::Rectangle<float> (x0, 1.0f, juce::jmax (8.0f, x1 - x0), (float) row.getHeight() - 2.0f);
+            const float corner = theme::deep() ? 6.0f : 10.0f;
+            // Grey like the effect blocks (30.11., wish of the user: the channel-coloured frame looked too blue).
+            g.setColour (theme::panel2.withAlpha (off ? 0.35f : 0.7f));
+            g.fillRoundedRectangle (r, corner);
+            g.setColour (theme::cardLine.withAlpha (off ? 0.5f : 1.0f));
+            g.drawRoundedRectangle (r.reduced (0.5f), corner, 1.2f);
+        }
+    }
+
+    /** Studio Voice's rack: its lime stripe runs along the top of the whole rack, over its blocks (30.11., wish of the
+        user: "show that it belongs together"). */
+    void paintVoiceStripes (juce::Graphics& g)
+    {
+        for (auto& h : units)
+        {
+            if (h.kind != Unit::Kind::head || ! chain.isVoiceRack (h.rack)) continue;
+            const Unit* end = nullptr;
+            for (auto& e : units) if (e.kind == Unit::Kind::end && e.rack == h.rack) end = &e;
+            if (end == nullptr) continue;
+            const float x0 = (float) h.comp->getX() + 1.0f, x1 = (float) end->comp->getRight() - 1.0f;
+            const auto r = juce::Rectangle<float> (x0, 1.0f, juce::jmax (8.0f, x1 - x0), (float) row.getHeight() - 2.0f);
+            const float corner = theme::deep() ? 6.0f : 10.0f;
+            juce::Path shape;
+            shape.addRoundedRectangle (r, corner);
+            juce::Graphics::ScopedSaveState keep (g);
+            g.reduceClipRegion (shape);
+            g.setColour (theme::fxVoice);
+            g.fillRect (r.withHeight (4.0f));
+            g.setColour (theme::fxVoice.withAlpha (0.5f));
+            g.strokePath (shape, juce::PathStrokeType (1.2f));
+        }
+    }
+
     /** Soft glow behind the selected blocks (their cards draw the rest, drawSelectedCard). */
     void paintGlow (juce::Graphics& g)
     {
+        paintRackFrames (g);
         for (auto& u : units)
             if (isSelected (u.slot) && u.comp->isVisible())
             {
@@ -480,14 +839,15 @@ private:
                              [&e, ch, removed] { clip::removeAgain (e, ch, *removed); } });
     }
 
-    /** Inserts a clip's blocks (one block, a chain, a channel's chain) at index and selects them. */
-    void insertClip (const juce::XmlElement& x, int index)
+    /** Inserts a clip's blocks (one block, a chain, a channel's chain, a rack) at index (into rack, if >= 0) and selects them. */
+    void insertClip (const juce::XmlElement& x, int index, int rack = -1)
     {
         auto copy = std::make_shared<juce::XmlElement> (x);
-        later ([copy, index] (FxRack& r)
+        later ([copy, index, rack] (FxRack& r)
         {
             const int at = index < 0 || index > r.chain.size() ? r.chain.size() : index;
             const int n = clip::insertBlocks (r.ctx.engine, r.channel, *copy, at);
+            r.joinRack (at, n, rack);
             r.selection.clear();
             for (int k = 0; k < n; ++k) r.selection.push_back (at + k);
             if (n < clip::numBlocks (copy.get()))
@@ -508,6 +868,192 @@ private:
     {
         const auto v = sortedSelection();
         if (auto x = selectionClip()) insertClip (*x, v.back() + 1);
+    }
+
+    //--------------------------------------------------------------------------
+    // Racks (30.11.)
+    /** Groups the selected blocks into a new rack (Ctrl+G). */
+    void groupSelection()
+    {
+        const auto v = sortedSelection();
+        if (v.empty()) return;
+        if (chain.freeRack() < 0)
+        {
+            dialog::message (this, dialog::Kind::info, "No more racks", "A chain can have " + juce::String (kRacks) + " racks: ungroup or delete one first.");
+            return;
+        }
+        later ([v] (FxRack& r)
+        {
+            const int rack = r.chain.groupIntoRack (v, "Rack");
+            if (rack < 0) return;
+            const auto range = r.chain.rackRange (rack);
+            r.selection.clear();
+            for (int k = range.getStart(); k <= range.getEnd(); ++k) r.selection.push_back (k);
+        });
+    }
+
+    /** The racks of the selected blocks are dissolved (their blocks stay) (Ctrl+Shift+G). */
+    void ungroupSelection()
+    {
+        std::set<int> racks;
+        for (int i : selection) if (auto* s = chain.getSlot (i); s != nullptr && s->rack >= 0) racks.insert (s->rack);
+        if (racks.empty()) return;
+        for (int k : racks) if (chain.isVoiceRack (k)) { splitVoice(); return; }
+        later ([racks] (FxRack& r) { for (int k : racks) r.chain.ungroup (k); });
+    }
+
+    void renameRack (int r)
+    {
+        juce::Component::SafePointer<FxRack> safe (this);
+        dialog::askText (this, "Rename rack", {}, chain.racks[(size_t) r].name, "Rename", [safe, r] (juce::String name)
+        {
+            if (safe == nullptr || name.trim().isEmpty()) return;
+            safe->chain.racks[(size_t) r].name = name.trim();
+            safe->changedRack();
+        });
+    }
+
+    /** The rack's header menu. */
+    void showRackMenu (int r)
+    {
+        const auto range = chain.rackRange (r);
+        if (range.getStart() < 0) return;
+        auto& info = chain.racks[(size_t) r];
+        auto* on = chain.rackOn[(size_t) r];
+        selection.clear();
+        for (int k = range.getStart(); k <= range.getEnd(); ++k) selection.push_back (k);
+        anchor = range.getStart();
+        showSelection();
+        grabKeyboardFocus();
+        juce::PopupMenu m;
+        if (chain.isVoiceRack (r))
+        {
+            auto& v = ctx.engine.fxOf (channel).voices[0];
+            m.addSectionHeader ("Studio Voice   (" + juce::String (range.getLength()) + " effects)");
+            m.addItem (v.showFx->isOn() ? "Hide its effects" : "Show its effects", [&v] { v.showFx->toggle(); });
+            m.addItem (v.on->isOn() ? "Switch off" : "Switch on", [&v] { v.on->toggle(); });
+            m.addSeparator();
+            m.addItem ("Copy   (Ctrl+C)", [this] { copySelection(); });
+            m.addItem ("Save as preset...", [this, r] { savePreset (clip::copyRack (ctx.engine, channel, r), "Studio Voice", "Studio Voice with its effects"); });
+            m.addSeparator();
+            m.addItem ("Split: keep its effects without Studio Voice", [this] { splitVoice(); });
+            m.addItem ("Delete with its effects   (Del)", [this] { deleteSelection(); });
+            m.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
+            return;
+        }
+        m.addSectionHeader (info.name + "   (rack, " + juce::String (range.getLength() + 1) + " effects)");
+        m.addItem ("Rename...", [this, r] { renameRack (r); });
+        m.addItem (on != nullptr && on->isOn() ? "Switch off (all its effects)" : "Switch on", [on] { if (on != nullptr) on->toggle(); });
+        m.addItem (info.folded ? "Unfold (show its effects)" : "Fold (only the header)", [this, r] { chain.racks[(size_t) r].folded = ! chain.racks[(size_t) r].folded; changedRack(); });
+        m.addItem (info.showMacros ? "Hide the macros" : "Show the macros", [this, r] { chain.racks[(size_t) r].showMacros = ! chain.racks[(size_t) r].showMacros; changedRack(); });
+        // Plugins can't be right-clicked for their parameters: map them from here.
+        juce::PopupMenu plug;
+        for (int i = range.getStart(); i <= range.getEnd(); ++i)
+        {
+            auto* s = chain.getSlot (i);
+            if (! s->isPlugin()) continue;
+            juce::PopupMenu params;
+            auto& ps = s->instance->getParameters();
+            for (int pi = 0; pi < juce::jmin (ps.size(), 256); ++pi)
+            {
+                juce::PopupMenu macros;
+                for (int mm = 0; mm < kMacros; ++mm)
+                    macros.addItem (macroName (r, mm), [this, i, pi, mm] { ctx.engine.linkPluginToMacro (channel, i, pi, mm); rebuild(); });
+                params.addSubMenu (ps[pi]->getName (40).isEmpty() ? "Parameter " + juce::String (pi + 1) : ps[pi]->getName (40), macros);
+            }
+            plug.addSubMenu (s->instance->getName(), params, ps.size() > 0);
+        }
+        if (plug.getNumItems() > 0) m.addSubMenu ("Map a plugin parameter to a macro", plug);
+        m.addSeparator();
+        m.addItem ("Copy rack   (Ctrl+C)", [this] { copySelection(); });
+        m.addItem ("Duplicate rack   (Ctrl+D)", [this] { duplicateSelection(); });
+        m.addItem ("Save rack as preset...", [this, r]
+        {
+            savePreset (clip::copyRack (ctx.engine, channel, r), chain.racks[(size_t) r].name, "the rack");
+        });
+        m.addSeparator();
+        m.addItem ("Ungroup (keep its effects)   (Ctrl+Shift+G)", [this, r] { later ([r] (FxRack& f) { f.chain.ungroup (r); }); });
+        m.addItem ("Delete rack with its effects   (Del)", [this] { deleteSelection(); });
+        m.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
+    }
+
+    juce::String macroName (int r, int m) const
+    {
+        const auto& n = chain.racks[(size_t) r].macroNames[(size_t) m];
+        return n.isNotEmpty() ? n : "Macro " + juce::String (m + 1);
+    }
+
+    /** Right-click on a macro knob: what it turns (each with its range), rename. */
+    void addMacroMenu (int r, int m, juce::PopupMenu& pm)
+    {
+        pm.addSectionHeader (macroName (r, m) + " turns");
+        int count = 0;
+        for (int i = 0; i < chain.size(); ++i)
+        {
+            auto* s = chain.getSlot (i);
+            if (s->rack != r) continue;
+            for (int li = 0; li < (int) s->links.size(); ++li)
+            {
+                const auto& l = s->links[(size_t) li];
+                if (l.macro != m) continue;
+                ++count;
+                auto current = [this, i, key = l.key]
+                {
+                    auto* slot = chain.getSlot (i);
+                    if (slot == nullptr) return 0.0f;
+                    if (slot->isPlugin())
+                    {
+                        auto& ps = slot->instance->getParameters();
+                        const int idx = key.substring (1).getIntValue();
+                        return juce::isPositiveAndBelow (idx, ps.size()) ? ps[idx]->getValue() : 0.0f;
+                    }
+                    auto* p = ctx.engine.linkTarget (channel, i, key);
+                    return p != nullptr ? p->getNormalised() : 0.0f;
+                };
+                auto edit = [this, i, key = l.key] (std::function<void (MacroLink&)> f)
+                {
+                    if (auto* slot = chain.getSlot (i))
+                        for (auto& x : slot->links) if (x.key == key) f (x);
+                    chain.touch();
+                    ctx.engine.updateRackMacros (true);
+                };
+                juce::PopupMenu sub;
+                sub.addItem ("Set 0 % to its current value", [edit, current] { const float v = current(); edit ([v] (MacroLink& x) { x.lo = v; }); });
+                sub.addItem ("Set 100 % to its current value", [edit, current] { const float v = current(); edit ([v] (MacroLink& x) { x.hi = v; }); });
+                sub.addItem ("Full range", [edit] { edit ([] (MacroLink& x) { x.lo = 0.0f; x.hi = 1.0f; }); });
+                sub.addItem ("Invert", [edit] { edit ([] (MacroLink& x) { std::swap (x.lo, x.hi); }); });
+                sub.addSeparator();
+                sub.addItem ("Remove", [this, i, key = l.key]
+                {
+                    if (auto* slot = chain.getSlot (i))
+                        slot->links.erase (std::remove_if (slot->links.begin(), slot->links.end(), [&] (const MacroLink& x) { return x.key == key; }), slot->links.end());
+                    chain.touch();
+                    rebuild();
+                });
+                pm.addSubMenu (ctx.engine.linkName (channel, i, l) + "   (" + juce::String (juce::roundToInt (l.lo * 100.0f)) + " .. "
+                                   + juce::String (juce::roundToInt (l.hi * 100.0f)) + " %)", sub);
+            }
+        }
+        if (count == 0) pm.addItem ("(nothing yet: right-click a knob of an effect in the rack > Map to macro)", false, false, nullptr);
+        pm.addSeparator();
+        pm.addItem ("Rename macro...", [this, r, m]
+        {
+            juce::Component::SafePointer<FxRack> safe (this);
+            dialog::askText (this, "Rename macro", {}, macroName (r, m), "Rename", [safe, r, m] (juce::String name)
+            {
+                if (safe == nullptr) return;
+                safe->chain.racks[(size_t) r].macroNames[(size_t) m] = name.trim();
+                safe->changedRack();
+            });
+        });
+        pm.addItem ("Remove all it turns", count > 0, false, [this, r, m]
+        {
+            for (int i = 0; i < chain.size(); ++i)
+                if (auto* slot = chain.getSlot (i); slot->rack == r)
+                    slot->links.erase (std::remove_if (slot->links.begin(), slot->links.end(), [m] (const MacroLink& x) { return x.macro == m; }), slot->links.end());
+            chain.touch();
+            rebuild();
+        });
     }
 
     //--------------------------------------------------------------------------
@@ -550,14 +1096,14 @@ private:
 
     static constexpr int kGap = 0, kCardWidth = 190, kPlusWidth = 40;
 
-    /** Hooks a section header up to dragging / removing / the block menu of unit index i. */
-    void chainControls (Section& s, int i)
+    /** Hooks a section header up to dragging / removing / the block menu of chain slot i (unit index ui). */
+    void chainControls (Section& s, int i, int ui)
     {
         s.enableChainControls ([this, i] { later ([i] (FxRack& r) { r.removeBlocks ({ i }); }); });
         s.onMenu = [this, i] { showBlockMenu (i); };
         s.grip.onDown = [this, &s] (const juce::MouseEvent& e) { grabX = e.getEventRelativeTo (s.getParentComponent()).getMouseDownX(); };
-        s.grip.onDrag = [this, i] (const juce::MouseEvent& e) { unitDragged (i, e.getEventRelativeTo (&row).x - grabX); };
-        s.grip.onDrop = [this, i] { unitDropped (i); };
+        s.grip.onDrag = [this, ui] (const juce::MouseEvent& e) { unitDragged (ui, e.getEventRelativeTo (&row).x - grabX); };
+        s.grip.onDrop = [this, ui] { unitDropped (ui); };
     }
 
     /** Runs an edit of the chain after the current mouse / menu handler and rebuilds the blocks. */
@@ -577,19 +1123,95 @@ private:
 
     void rebuild()
     {
+        // Folding / unfolding a rack (only the fold changed, 30.11., wish of the user: "smooth"): the blocks slide out
+        // of / into its header and fade, everything behind glides. Remember where things were.
+        struct Was { Unit::Kind kind; int rack; const PluginSlot* ptr; juce::Rectangle<int> bounds; bool shown; };
+        std::vector<Was> was;
+        for (auto& u : units) was.push_back ({ u.kind, u.rack, u.ptr, u.comp->getBounds(), u.shown && u.comp->isVisible() });
+        const auto plusWas = plus.getBounds();
+        std::vector<std::pair<const PluginSlot*, int>> structure;
+        std::array<bool, kRacks> folded {};
+        for (int i = 0; i < chain.size(); ++i) structure.push_back ({ chain.getSlot (i), chain.getSlot (i)->rack });
+        for (int r = 0; r < kRacks; ++r) folded[(size_t) r] = chain.racks[(size_t) r].folded;
+        const bool foldMove = ! units.empty() && structure == seenStructure && folded != seenFolded;
+        seenStructure = structure;
+        seenFolded = folded;
+
         animator.clear();
         units.clear();
         dragIndex = dropIndex = -1;
+        dragUnits.clear();
         selection.erase (std::remove_if (selection.begin(), selection.end(), [this] (int i) { return i < 0 || i >= chain.size(); }), selection.end());
         seenVersion = chain.getVersion();
+        int open = -1;   // rack whose header was added and whose end is not
+        auto closeRack = [this, &open]
+        {
+            if (open < 0) return;
+            Unit e;
+            e.kind = Unit::Kind::end;
+            e.rack = open;
+            auto end = std::make_unique<RackEnd> (rackColour());
+            const int r = open;
+            end->plus.onClick = [this, r, p = &end->plus] { const auto range = chain.rackRange (r); addMenu (range.getEnd() + 1, r).showMenuAsync (juce::PopupMenu::Options().withTargetComponent (p)); };
+            e.width = RackEnd::kWidth;
+            e.comp = std::move (end);
+            row.addAndMakeVisible (*e.comp);
+            units.push_back (std::move (e));
+            open = -1;
+        };
         for (int i = 0; i < chain.size(); ++i)
         {
             auto* slot = chain.getSlot (i);
+            if (slot->rack != open)
+            {
+                closeRack();
+                if (slot->rack >= 0 && chain.isVoiceRack (slot->rack))
+                {
+                    // Studio Voice heads its rack: its block is the header (dragging it moves the rack), its
+                    // stages are the rack's blocks.
+                    if (auto made = makeBuiltinUnit (ctx, channel, slot->builtin, slot->fxInstance, colour, blockName (i));
+                        made != nullptr && made->comp != nullptr && made->section != nullptr)
+                    {
+                        Unit h;
+                        h.kind = Unit::Kind::head;
+                        h.rack = slot->rack;
+                        h.slot = i;
+                        h.ptr = slot;
+                        chainControls (*made->section, i, (int) units.size());
+                        voiceHeadControls (*made->section, slot->rack);
+                        h.section = made->section;
+                        h.tick = made->tick;
+                        h.width = juce::jmax (made->width, made->section->minimumWidth());
+                        h.comp = std::move (made->comp);
+                        row.addAndMakeVisible (*h.comp);
+                        units.push_back (std::move (h));
+                        open = slot->rack;
+                        continue;
+                    }
+                }
+                if (slot->rack >= 0)
+                {
+                    Unit h;
+                    h.kind = Unit::Kind::head;
+                    h.rack = slot->rack;
+                    auto head = std::make_unique<RackHead> (ctx, channel, chain, slot->rack, rackColour());
+                    rackControls (*head, (int) units.size());
+                    h.width = RackHead::widthFor (chain.racks[(size_t) slot->rack]);
+                    h.comp = std::move (head);
+                    row.addAndMakeVisible (*h.comp);
+                    units.push_back (std::move (h));
+                    open = slot->rack;
+                }
+            }
             Unit u;
+            u.rack = slot->rack;
+            u.ptr = slot;
+            u.shown = slot->rack < 0 || ! chain.racks[(size_t) slot->rack].folded;
+            const int ui = (int) units.size();
             if (slot->isPlugin())
             {
                 auto card = std::make_unique<PluginCard> (*slot, colour);
-                chainControls (card->section, i);   // drag, remove, menu: like every block
+                chainControls (card->section, i, ui);   // drag, remove, menu: like every block
                 u.section = &card->section;
                 u.width = card->preferredWidth();
                 u.comp = std::move (card);
@@ -604,13 +1226,15 @@ private:
                 Section* sec = made->section;
                 u.section = sec;
                 if (u.comp == nullptr) continue;
-                chainControls (*sec, i);
+                chainControls (*sec, i, ui);
                 u.width = juce::jmax (u.width, sec->minimumWidth());
             }
             u.slot = i;
-            row.addAndMakeVisible (*u.comp);
+            row.addChildComponent (*u.comp);
+            u.comp->setVisible (u.shown);
             units.push_back (std::move (u));
         }
+        closeRack();
         const bool empty = units.empty();
         plus.setVisible (! empty || theme::deep());   // Deep theme: the same button with and without blocks
         addChip.setVisible (empty && ! theme::deep());
@@ -621,9 +1245,10 @@ private:
             u.comp->setAlpha (u.alpha);
         }
         layoutUnits();
+        if (foldMove) animateFold (was, plusWas);
         const int land = std::exchange (landAt, -1);
         for (auto& u : units)
-            if (u.slot == land)
+            if (u.kind == Unit::Kind::block && u.slot == land && u.shown)
             {
                 const auto target = u.comp->getBounds();
                 u.comp->setTopLeftPosition (landFromX, 0);
@@ -631,12 +1256,67 @@ private:
                 animator.moveTo (*u.comp, target);
             }
         showSelection();
+        row.repaint();
+    }
+
+    /** Hooks a rack's header up to dragging the rack, its menu, folding, renaming and its macros' menus. */
+    void rackControls (RackHead& h, int ui)
+    {
+        const int r = h.rack;
+        h.grip.onDown = [this, &h] (const juce::MouseEvent& e) { grabX = e.getEventRelativeTo (&h).getMouseDownX(); };
+        h.grip.onDrag = [this, ui] (const juce::MouseEvent& e) { unitDragged (ui, e.getEventRelativeTo (&row).x - grabX); };
+        h.grip.onDrop = [this, ui] { unitDropped (ui); };
+        h.grip.onMenu = [this, r] { showRackMenu (r); };
+        h.menu.onClick = [this, r] { showRackMenu (r); };
+        h.fold.onClick = [this, r] { chain.racks[(size_t) r].folded = ! chain.racks[(size_t) r].folded; changedRack(); };
+        h.macroMenu = [this, r] (int m, juce::PopupMenu& pm) { addMacroMenu (r, m, pm); };
+    }
+
+    /** Studio Voice's block as its rack's header: its menu is the rack's, its trash removes the whole rack. */
+    void voiceHeadControls (Section& s, int r)
+    {
+        s.onMenu = [this, r] { showRackMenu (r); };
+        s.remove.setTooltip ("Remove Studio Voice with its effects (Ctrl+Z brings it back)");
+        s.remove.onClick = [this, r]
+        {
+            later ([r] (FxRack& f)
+            {
+                const auto range = f.chain.rackRange (r);
+                std::vector<int> v;
+                for (int k = range.getStart(); k >= 0 && k <= range.getEnd(); ++k) v.push_back (k);
+                f.removeBlocks (v);
+            });
+        };
+    }
+
+    /** Studio Voice's rack dissolved: its blocks stay with what they run now (Split). */
+    void splitVoice()
+    {
+        juce::Component::SafePointer<FxRack> safe (this);
+        later ([safe] (FxRack& f)
+        {
+            const auto err = f.ctx.engine.convertVoice (f.channel, 0);
+            if (err.isNotEmpty()) dialog::message (&f, dialog::Kind::info, "Studio Voice not split", err);
+        });
+    }
+
+    /** A rack's name or look changed: saved with the session (autosave watches the chain's version), shown again. */
+    void changedRack()
+    {
+        chain.touch();
+        later ([] (FxRack&) {});
+    }
+
+    void mouseDoubleClick (const juce::MouseEvent& e) override
+    {
+        if (const int r = rackHeadAt (e); r >= 0 && ! chain.isVoiceRack (r) && e.eventComponent != nullptr && dynamic_cast<DragGrip*> (e.eventComponent) != nullptr)
+            renameRack (r);
     }
 
     int contentWidth (bool withPlus) const
     {
         int w = 0;
-        for (auto& u : units) w += u.width + kGap;
+        for (auto& u : units) if (u.shown) w += u.width + kGap;
         return w + (withPlus ? kPlusWidth + 6 : 0);
     }
 
@@ -669,18 +1349,20 @@ private:
         plus.setVisible (! units.empty() || theme::deep());
         addChip.setVisible (units.empty() && ! theme::deep() && externalDrop < 0);
         emptyInfo.setVisible (units.empty() && externalDrop < 0);
-        int x = 0, k = 0;
+        int x = 0, q = 0;
         for (int i = 0; i < (int) units.size(); ++i)
         {
-            if (i == dragIndex) continue;   // follows the mouse
-            if (k == dropIndex) x += units[(size_t) dragIndex].width + kGap;   // gap where it would land
-            if (i == externalDrop) x += externalWidth + kGap;                  // a block from the effect browser
-            put (*units[(size_t) i].comp, { x, 0, units[(size_t) i].width, h });
-            x += units[(size_t) i].width + kGap;
-            ++k;
+            auto& u = units[(size_t) i];
+            if (! u.leaving && u.comp->isVisible() != u.shown) u.comp->setVisible (u.shown);
+            if (! u.shown || isDragged (i)) continue;   // hidden in a folded rack / follows the mouse
+            if (q == dropIndex) x += dragWidth + kGap;          // gap where it would land
+            if (q == externalDrop) x += externalWidth + kGap;   // a block from the effect browser
+            put (*u.comp, { x, 0, u.width, h });
+            x += u.width + kGap;
+            ++q;
         }
-        if (dragIndex >= 0 && dropIndex >= k) x += units[(size_t) dragIndex].width + kGap;
-        if (externalDrop >= (int) units.size()) x += externalWidth + kGap;
+        if (dragIndex >= 0 && dropIndex >= q) x += dragWidth + kGap;
+        if (externalDrop >= q) x += externalWidth + kGap;
         // Deep theme: as high as the blocks (their cards are inset by 3 px).
         if (theme::deep()) put (plus, { x + 3, 3, kPlusWidth, h - 6 });
         else               put (plus, { x + 6, 6, kPlusWidth, h - 12 });
@@ -690,9 +1372,16 @@ private:
     float targetAlpha (const Unit& u) const
     {
         bool off = bypass.isOn();
+        if (u.kind != Unit::Kind::block)
+        {
+            // A rack's header and edge: dimmed while the rack is off (its ON stays bright enough to see).
+            if (auto* on = chain.rackOn[(size_t) juce::jlimit (0, kRacks - 1, u.rack)]; on != nullptr && ! on->isOn()) off = true;
+            return off ? 0.6f : 1.0f;
+        }
         if (const auto* s = chain.getSlot (u.slot); s != nullptr && ! off)
         {
-            if (s->isPlugin()) off = s->bypassed.load();
+            if (chain.rackOff (*s)) off = true;
+            else if (s->isPlugin()) off = s->bypassed.load();
             else if (auto* on = ctx.engine.fxOnParam (channel, s->builtin, s->fxInstance)) off = ! on->isOn();
         }
         return off ? 0.4f : 1.0f;
@@ -710,37 +1399,99 @@ private:
         fading = false;
         for (auto& u : units)
         {
-            const float target = targetAlpha (u);
-            u.alpha += (target - u.alpha) * 0.25f;
+            const float target = u.leaving ? 0.0f : targetAlpha (u);
+            u.alpha += (target - u.alpha) * (u.leaving ? 0.3f : 0.25f);
             if (std::abs (target - u.alpha) < 0.01f) u.alpha = target;
             else fading = true;
             u.comp->setAlpha (u.alpha);
+            if (u.leaving && u.alpha <= 0.0f) { u.leaving = false; u.comp->setVisible (false); }
+        }
+    }
+
+    /** After a rebuild for a fold: things that stay glide from where they were; blocks that appear slide out of their
+        rack's header and fade in, blocks that go slide into it and fade out. */
+    template <typename WasList>
+    void animateFold (const WasList& was, juce::Rectangle<int> plusWas)
+    {
+        auto oldOf = [&was] (const Unit& u)
+        {
+            const typename WasList::value_type* found = nullptr;
+            for (auto& w : was)
+                if (w.kind == u.kind && w.rack == u.rack && w.ptr == u.ptr) { found = &w; break; }
+            return found;
+        };
+        auto headRight = [this, &was] (int rack, bool before)
+        {
+            if (before) { for (auto& w : was) if (w.kind == Unit::Kind::head && w.rack == rack) return w.bounds.getRight(); }
+            else        { for (auto& u : units) if (u.kind == Unit::Kind::head && u.rack == rack) return u.comp->getRight(); }
+            return 0;
+        };
+        for (auto& u : units)
+        {
+            const auto* w = oldOf (u);
+            const auto target = u.comp->getBounds();
+            if (u.shown)
+            {
+                if (w != nullptr && w->shown)
+                {
+                    if (w->bounds != target) { u.comp->setBounds (w->bounds); animator.moveTo (*u.comp, target); }
+                    continue;
+                }
+                u.comp->setBounds (target.withX (headRight (u.rack, true) + kGap - target.getWidth() / 3));
+                u.comp->toBack();
+                animator.moveTo (*u.comp, target);
+                u.alpha = 0.0f;
+                u.comp->setAlpha (0.0f);
+                fading = true;
+            }
+            else if (w != nullptr && w->shown)
+            {
+                u.comp->setVisible (true);
+                u.comp->setBounds (w->bounds);
+                u.comp->toBack();
+                animator.moveTo (*u.comp, w->bounds.withX (headRight (u.rack, false) + kGap - w->bounds.getWidth() / 3));
+                u.leaving = true;
+                fading = true;
+            }
+        }
+        if (plusWas != plus.getBounds() && ! plusWas.isEmpty())
+        {
+            const auto t = plus.getBounds();
+            plus.setBounds (plusWas);
+            animator.moveTo (plus, t);
         }
     }
 
     //--------------------------------------------------------------------------
     /** Built-in effects and VST3 plugins (each with its presets in a submenu, if it has any) and chain presets;
         chosen ones are inserted at index (-1 = end). */
-    juce::PopupMenu addMenu (int index)
+    juce::PopupMenu addMenu (int index, int rack = -1)
     {
         juce::PopupMenu m;
         juce::Component::SafePointer<FxRack> safe (this);
-        auto insertPreset = [safe, index] (const presets::Preset& p)
+        auto insertPreset = [safe, index, rack] (const presets::Preset& p)
         {
-            return [safe, index, p]
+            return [safe, index, rack, p]
             {
                 if (safe == nullptr) return;
-                if (auto x = presets::load (p)) safe->insertClip (*x, index);
+                if (auto x = presets::load (p)) safe->insertClip (*x, index, rack);
                 else dialog::message (safe.getComponent(), dialog::Kind::warning, "Preset not found", "The preset file is gone or cannot be read.");
             };
         };
+        const auto rs = presets::racks();
+        if (! rs.empty() && rack < 0)
+        {
+            juce::PopupMenu sub;
+            for (auto& p : rs) sub.addItem (p.name + "   (" + juce::String (p.blocks) + ")", insertPreset (p));
+            m.addSubMenu ("Rack presets", sub);
+        }
         if (const auto cs = presets::chains(); ! cs.empty())
         {
             juce::PopupMenu sub;
             for (auto& p : cs) sub.addItem (p.name + "   (" + juce::String (p.blocks) + ")", insertPreset (p));
             m.addSubMenu ("Chain presets", sub);
-            m.addSeparator();
         }
+        if (m.getNumItems() > 0) m.addSeparator();
         m.addSectionHeader ("Built-in effects");
         for (auto f : ctx.engine.typicalFx (channel))   // the effects made for this kind of channel (the browser has all)
         {
@@ -748,12 +1499,13 @@ private:
             for (int k = 0; k < Engine::maxInstances (f); ++k) used += chain.hasBuiltin (f, k) ? 1 : 0;
             const bool full = used >= Engine::maxInstances (f);
             const auto label = fxName (f) + (f == Fx::stems ? "  (beta)" : "") + (full ? "   (" + juce::String (used) + " in the chain, the most possible)" : juce::String());
-            auto add = [safe, f, index]
+            auto add = [safe, f, index, rack]
             {
                 if (safe == nullptr) return;
-                fxdrag::add (safe->ctx, safe->channel, fxdrag::builtin (f), index, safe.getComponent(), [safe, index] (int at, int)
+                fxdrag::add (safe->ctx, safe->channel, fxdrag::builtin (f), index, safe.getComponent(), [safe, index, rack] (int at, int n)
                 {
                     if (safe == nullptr) return;
+                    safe->joinRack (at, n, rack);
                     safe->selection = { at };
                     safe->anchor = at;
                     safe->rebuild();
@@ -779,7 +1531,7 @@ private:
             // brings (source: MIDI) and go first in the chain, the channel's effects come after them.
             if (d.isInstrument && ! (channel >= 0 && channel < kMaxInputs)) continue;
             const int at0 = d.isInstrument && index < 0 ? 0 : index;
-            auto create = [safe, d, index = at0]
+            auto create = [safe, d, index = at0, rack]
             {
                 if (safe == nullptr) return;
                 auto& eng = safe->ctx.engine;
@@ -792,6 +1544,7 @@ private:
                 }
                 const int at = index < 0 ? safe->chain.size() : index;
                 safe->chain.add (std::move (inst), d, at);
+                safe->joinRack (at, 1, rack);
                 safe->selection = { at };
                 safe->anchor = at;
                 safe->rebuild();
@@ -856,6 +1609,8 @@ private:
             m.addItem ("Duplicate " + n + "   (Ctrl+D)", [this] { duplicateSelection(); });
             m.addItem ("Delete " + n + "   (Del)", [this] { deleteSelection(); });
             m.addSeparator();
+            m.addItem ("Group into a rack   (Ctrl+G)", chain.freeRack() >= 0, false, [this] { groupSelection(); });
+            m.addSeparator();
             m.addItem ("Save " + n + " as chain preset...", [this]
             {
                 savePreset (selectionClip(), channelName() + " effects", "the selected effects");
@@ -890,7 +1645,25 @@ private:
             if (s->isPlugin()) { s->bypassed = isOn; rebuild(); }
             else if (auto* on = ctx.engine.fxOnParam (channel, s->builtin, s->fxInstance)) on->set (isOn ? 0.0f : 1.0f);
         });
-        m.addSubMenu ("Insert after this", addMenu (i + 1));
+        m.addSubMenu ("Insert after this", addMenu (i + 1, i + 1 <= chain.rackRange (slot->rack).getEnd() || slot->rack < 0 ? -1 : slot->rack));
+        if (slot->rack < 0)
+            m.addItem ("Group into a rack   (Ctrl+G)", chain.freeRack() >= 0, false, [this] { groupSelection(); });
+        else
+        {
+            const int r = slot->rack;
+            m.addItem ("Take out of the rack \"" + chain.racks[(size_t) r].name + "\"", [this, i, r]
+            {
+                later ([i, r] (FxRack& f)
+                {
+                    // Out at the rack's nearer end.
+                    const auto range = f.chain.rackRange (r);
+                    const bool before = i - range.getStart() < range.getEnd() - i;
+                    const int to = before ? range.getStart() : range.getEnd();
+                    f.chain.move (i, to, -1);
+                    f.selection = { to };
+                });
+            });
+        }
         if (! slot->isPlugin() && slot->builtin == Fx::voice)
             m.addItem ("Split into effects (to fine-tune)", [this, k = slot->fxInstance]
             {
@@ -1039,7 +1812,9 @@ private:
     PlusButton plus;
     Chip addChip { "+  Add effect", theme::text };
     InfoButton emptyInfo;
-    int dragIndex = -1, dropIndex = -1, grabX = 0;
+    int dragIndex = -1, dropIndex = -1, grabX = 0;   // unit being dragged, place it would land at
+    std::vector<int> dragUnits;                       // units moving with it (a rack: all of it)
+    int dragWidth = 0;
     int landAt = -1, landFromX = 0;   // block that was just dropped: glides from there to its place after the rebuild
     std::vector<int> selection;        // selected blocks (chain indices)
     int anchor = -1;                   // last clicked block (Shift+click selects the range from it)
@@ -1049,6 +1824,8 @@ private:
     std::unique_ptr<juce::FileChooser> chooser;
     bool fading = false;
     uint32_t seenVersion = ~0u;
+    std::vector<std::pair<const PluginSlot*, int>> seenStructure;   // chain at the last rebuild (fold animation)
+    std::array<bool, kRacks> seenFolded {};
     LayoutAnimator animator { *this };
     VBlank fadeVBlank { this, [this] (double t) { fadeFrame (t); } };
 };
@@ -1189,8 +1966,46 @@ namespace hydra
 {
 using namespace fxui;
 
+namespace
+{
+/** Right-click menu of any parameter of a block in an effect rack: "Map to macro" (and away from it). */
+void addRackParamMenu (UiContext& ctx, Param& p, juce::PopupMenu& m)
+{
+    auto& e = ctx.engine;
+    for (int ch = 0; ch < kNumChannels; ++ch)
+    {
+        if (! isFxChannel (ch) || ! p.id.startsWith (Engine::channelPrefix (ch))) continue;
+        juce::String key;
+        const int i = e.slotOfParam (ch, p, &key);
+        auto& chain = e.chainFor (ch);
+        auto* s = chain.getSlot (i);
+        if (s == nullptr || s->rack < 0 || key == ".on") return;
+        const int r = s->rack;
+        int linked = -1;
+        for (auto& l : s->links) if (l.key == key) linked = l.macro;
+        juce::PopupMenu sub;
+        for (int mm = 0; mm < kMacros; ++mm)
+        {
+            const auto& n = chain.racks[(size_t) r].macroNames[(size_t) mm];
+            sub.addItem (n.isNotEmpty() ? n : "Macro " + juce::String (mm + 1), true, linked == mm, [&e, ch, pp = &p, mm] { e.linkToMacro (ch, *pp, mm); });
+        }
+        m.addSeparator();
+        m.addSubMenu ("Map to macro of \"" + chain.racks[(size_t) r].name + "\"", sub);
+        if (linked >= 0)
+            m.addItem ("Remove from macro " + juce::String (linked + 1), [&e, ch, i, key]
+            {
+                if (auto* slot = e.chainFor (ch).getSlot (i))
+                    slot->links.erase (std::remove_if (slot->links.begin(), slot->links.end(), [&] (const MacroLink& x) { return x.key == key; }), slot->links.end());
+                e.chainFor (ch).touch();
+            });
+        return;
+    }
+}
+} // namespace
+
 std::unique_ptr<juce::Component> makeFxRack (UiContext& c, int channel, std::function<void()> scan)
 {
+    if (! c.paramMenu) c.paramMenu = [&c] (Param& p, juce::PopupMenu& m) { addRackParamMenu (c, p, m); };
     return std::make_unique<FxRack> (c, channel, std::move (scan));
 }
 void updateFxRackMeters (juce::Component* rack)
@@ -1286,6 +2101,7 @@ juce::Image renderFxBlock (UiContext& ctx, const juce::var& d, float pixelScale,
     card.accent = colour;
     card.name = d.getProperty ("name", {}).toString();
     if (kind == "plugin") { card.tag = "VST3"; }
+    else if ((bool) d.getProperty ("rack", false)) { card.tag = "EFFECT RACK"; card.sub = "preset"; card.accent = theme::fx; }
     else if ((bool) d.getProperty ("chain", false)) { card.tag = "EFFECT CHAIN"; card.sub = "preset"; card.accent = theme::fx; }
     else { card.tag = "VST3 PRESET"; }
     return snapshot (card, 190);

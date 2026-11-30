@@ -99,8 +99,58 @@ Fx fxFromId (const juce::String& id)
 }
 
 //==============================================================================
+void PluginChain::tidyRacks() noexcept
+{
+    // A rack is always one piece. Loose blocks that land between two blocks of the same rack join it (inserted into
+    // the rack); a rack in several pieces keeps its longest one, the blocks of the others leave it.
+    const int n = (int) slots.size();
+    auto runEnd = [this, n] (int i) { int j = i; while (j + 1 < n && slots[(size_t) (j + 1)]->rack == slots[(size_t) i]->rack) ++j; return j; };
+    for (int i = 0; i < n;)
+    {
+        const int j = runEnd (i);
+        if (slots[(size_t) i]->rack < 0 && i > 0 && j + 1 < n)
+        {
+            const int r = slots[(size_t) (i - 1)]->rack;
+            if (r >= 0 && slots[(size_t) (j + 1)]->rack == r)
+                for (int k = i; k <= j; ++k) slots[(size_t) k]->rack = r;
+        }
+        i = j + 1;
+    }
+    for (int r = 0; r < kRacks; ++r)
+    {
+        int bestStart = -1, bestLen = 0;
+        for (int i = 0; i < n;)
+        {
+            const int j = runEnd (i);
+            if (slots[(size_t) i]->rack == r && j - i + 1 > bestLen) { bestStart = i; bestLen = j - i + 1; }
+            i = j + 1;
+        }
+        for (int i = 0; i < n; ++i)
+            if (slots[(size_t) i]->rack == r && (i < bestStart || i >= bestStart + bestLen))
+            {
+                slots[(size_t) i]->rack = -1;
+                slots[(size_t) i]->links.clear();
+            }
+    }
+    // Studio Voice heads its rack: blocks that land in front of it are not part of it.
+    for (int i = 0; i < n; ++i)
+        if (slots[(size_t) i]->builtin == Fx::voice && slots[(size_t) i]->rack >= 0)
+            for (int k = i - 1; k >= 0 && slots[(size_t) k]->rack == slots[(size_t) i]->rack; --k)
+                slots[(size_t) k]->rack = -1;
+    for (auto& s : slots)
+        if (s->rack < 0 && ! s->links.empty()) s->links.clear();
+}
+
+bool PluginChain::isVoiceRack (int r) const noexcept
+{
+    const auto range = rackRange (r);
+    auto* s = getSlot (range.getStart());
+    return s != nullptr && s->builtin == Fx::voice;
+}
+
 void PluginChain::changed() noexcept
 {
+    tidyRacks();
     uint64_t mask = 0;
     bool instrument = false;
     for (auto& s : slots)
@@ -239,6 +289,7 @@ void PluginChain::add (std::unique_ptr<juce::AudioPluginInstance> p, const juce:
     slot->description = d;
     slot->takesMidi = slot->instance->acceptsMidi() || d.isInstrument;
     slot->instrument = d.isInstrument || slot->instance->getTotalNumInputChannels() == 0;
+    slot->watch();
 
     const int chans = juce::jmax (8, slot->instance->getTotalNumInputChannels(), slot->instance->getTotalNumOutputChannels());
     juce::AudioBuffer<float> bigger;
@@ -289,6 +340,149 @@ void PluginChain::move (int from, int to)
     auto s = std::move (slots[(size_t) from]);
     slots.erase (slots.begin() + from);
     slots.insert (slots.begin() + to, std::move (s));
+    changed();
+}
+
+//==============================================================================
+bool PluginChain::rackInUse (int r) const noexcept
+{
+    for (auto& s : slots) if (s->rack == r) return true;
+    return false;
+}
+
+int PluginChain::freeRack() const noexcept
+{
+    for (int r = 0; r < kRacks; ++r) if (! rackInUse (r)) return r;
+    return -1;
+}
+
+juce::Range<int> PluginChain::rackRange (int r) const noexcept
+{
+    int first = -1, last = -1;
+    for (int i = 0; i < (int) slots.size(); ++i)
+        if (slots[(size_t) i]->rack == r) { if (first < 0) first = i; last = i; }
+    return { first, last };
+}
+
+int PluginChain::groupIntoRack (std::vector<int> idx, const juce::String& name)
+{
+    std::sort (idx.begin(), idx.end());
+    idx.erase (std::unique (idx.begin(), idx.end()), idx.end());
+    idx.erase (std::remove_if (idx.begin(), idx.end(), [this] (int i) { return ! juce::isPositiveAndBelow (i, (int) slots.size()); }), idx.end());
+    if (idx.empty()) return -1;
+    const int r = freeRack();
+    if (r < 0) return -1;
+    racks[(size_t) r] = {};
+    racks[(size_t) r].name = name;
+    if (rackOn[(size_t) r] != nullptr) rackOn[(size_t) r]->reset();
+    for (auto* m : rackMacro[(size_t) r]) if (m != nullptr) m->reset();
+    const juce::SpinLock::ScopedLockType sl (lock);
+    std::vector<std::unique_ptr<PluginSlot>> moved;
+    for (auto it = idx.rbegin(); it != idx.rend(); ++it)
+    {
+        moved.insert (moved.begin(), std::move (slots[(size_t) *it]));
+        slots.erase (slots.begin() + *it);
+    }
+    for (auto& m : moved) { m->rack = r; m->links.clear(); }
+    slots.insert (slots.begin() + idx.front(), std::make_move_iterator (moved.begin()), std::make_move_iterator (moved.end()));
+    changed();
+    return r;
+}
+
+void PluginChain::ungroup (int r)
+{
+    if (! juce::isPositiveAndBelow (r, kRacks)) return;
+    {
+        const juce::SpinLock::ScopedLockType sl (lock);
+        for (auto& s : slots)
+            if (s->rack == r) { s->rack = -1; s->links.clear(); }
+        changed();
+    }
+    racks[(size_t) r] = {};
+    if (rackOn[(size_t) r] != nullptr) rackOn[(size_t) r]->reset();
+    for (auto* m : rackMacro[(size_t) r]) if (m != nullptr) m->reset();
+}
+
+void PluginChain::setRack (int i, int r)
+{
+    const juce::SpinLock::ScopedLockType sl (lock);
+    if (! juce::isPositiveAndBelow (i, (int) slots.size())) return;
+    auto& s = *slots[(size_t) i];
+    if (s.rack != r) { s.rack = juce::isPositiveAndBelow (r, kRacks) ? r : -1; s.links.clear(); }
+    changed();
+}
+
+void PluginChain::moveRange (int from, int count, int to)
+{
+    const juce::SpinLock::ScopedLockType sl (lock);
+    const int n = (int) slots.size();
+    if (count <= 0 || from < 0 || from + count > n) return;
+    std::vector<std::unique_ptr<PluginSlot>> moved (std::make_move_iterator (slots.begin() + from), std::make_move_iterator (slots.begin() + from + count));
+    slots.erase (slots.begin() + from, slots.begin() + from + count);
+    to = juce::jlimit (0, (int) slots.size(), to);
+    slots.insert (slots.begin() + to, std::make_move_iterator (moved.begin()), std::make_move_iterator (moved.end()));
+    changed();
+}
+
+void PluginChain::move (int from, int to, int r)
+{
+    const juce::SpinLock::ScopedLockType sl (lock);
+    if (! juce::isPositiveAndBelow (from, (int) slots.size()) || ! juce::isPositiveAndBelow (to, (int) slots.size()))
+        return;
+    auto s = std::move (slots[(size_t) from]);
+    slots.erase (slots.begin() + from);
+    if (s->rack != r) { s->rack = juce::isPositiveAndBelow (r, kRacks) ? r : -1; s->links.clear(); }
+    slots.insert (slots.begin() + to, std::move (s));
+    changed();
+}
+
+std::unique_ptr<juce::XmlElement> PluginChain::rackToXml (int r) const
+{
+    if (! juce::isPositiveAndBelow (r, kRacks)) return nullptr;
+    const auto& info = racks[(size_t) r];
+    auto x = std::make_unique<juce::XmlElement> ("RACK");
+    x->setAttribute ("index", r);
+    x->setAttribute ("name", info.name);
+    if (info.folded) x->setAttribute ("folded", true);
+    if (! info.showMacros) x->setAttribute ("macros", false);
+    if (rackOn[(size_t) r] != nullptr) x->setAttribute ("on", rackOn[(size_t) r]->isOn());
+    for (int m = 0; m < kMacros; ++m)
+    {
+        if (auto* p = rackMacro[(size_t) r][(size_t) m]; p != nullptr && p->get() != p->defaultValue) x->setAttribute ("m" + juce::String (m + 1), (double) p->get());
+        if (info.macroNames[(size_t) m].isNotEmpty()) x->setAttribute ("n" + juce::String (m + 1), info.macroNames[(size_t) m]);
+    }
+    return x;
+}
+
+void PluginChain::rackFromXml (int r, const juce::XmlElement& x)
+{
+    if (! juce::isPositiveAndBelow (r, kRacks)) return;
+    auto& info = racks[(size_t) r];
+    info = {};
+    info.name = x.getStringAttribute ("name", "Rack");
+    info.folded = x.getBoolAttribute ("folded");
+    info.showMacros = x.getBoolAttribute ("macros", true);
+    if (auto* on = rackOn[(size_t) r]) on->set (x.getBoolAttribute ("on", true) ? 1.0f : 0.0f);
+    for (int m = 0; m < kMacros; ++m)
+    {
+        info.macroNames[(size_t) m] = x.getStringAttribute ("n" + juce::String (m + 1));
+        if (auto* p = rackMacro[(size_t) r][(size_t) m]) p->set ((float) x.getDoubleAttribute ("m" + juce::String (m + 1), p->defaultValue));
+    }
+}
+
+void PluginChain::slotRackFromXml (int i, const juce::XmlElement& e, const std::array<int, kRacks>& rackMap)
+{
+    const int from = e.getIntAttribute ("rack", -1);
+    const int r = juce::isPositiveAndBelow (from, kRacks) ? rackMap[(size_t) from] : -1;
+    const juce::SpinLock::ScopedLockType sl (lock);
+    if (! juce::isPositiveAndBelow (i, (int) slots.size())) return;
+    auto& s = *slots[(size_t) i];
+    s.rack = juce::isPositiveAndBelow (r, kRacks) ? r : -1;
+    s.links.clear();
+    if (s.rack >= 0)
+        for (auto* l : e.getChildWithTagNameIterator ("LINK"))
+            s.links.push_back ({ juce::jlimit (0, kMacros - 1, l->getIntAttribute ("macro")), l->getStringAttribute ("key"),
+                                 (float) juce::jlimit (0.0, 1.0, l->getDoubleAttribute ("lo", 0.0)), (float) juce::jlimit (0.0, 1.0, l->getDoubleAttribute ("hi", 1.0)) });
     changed();
 }
 
@@ -346,14 +540,29 @@ std::unique_ptr<juce::XmlElement> PluginChain::slotToXml (int index) const
     {
         e->setAttribute ("builtin", fxId (s->builtin));
         if (s->fxInstance > 0) e->setAttribute ("instance", s->fxInstance);
-        return e;
     }
-    e->setAttribute ("bypass", s->bypassed.load());
-    if (auto d = s->description.createXml())
-        e->addChildElement (d.release());
-    juce::MemoryBlock state;
-    s->instance->getStateInformation (state);
-    e->createNewChildElement ("STATE")->addTextElement (state.toBase64Encoding());
+    else
+    {
+        e->setAttribute ("bypass", s->bypassed.load());
+        e->setAttribute ("uid", (int) s->uid);   // undo finds the instance by it (a new one gets a new uid)
+        if (auto d = s->description.createXml())
+            e->addChildElement (d.release());
+        juce::MemoryBlock state;
+        s->instance->getStateInformation (state);
+        e->createNewChildElement ("STATE")->addTextElement (state.toBase64Encoding());
+    }
+    if (s->rack >= 0)
+    {
+        e->setAttribute ("rack", s->rack);
+        for (auto& l : s->links)
+        {
+            auto* x = e->createNewChildElement ("LINK");
+            x->setAttribute ("macro", l.macro);
+            x->setAttribute ("key", l.key);
+            x->setAttribute ("lo", (double) l.lo);
+            x->setAttribute ("hi", (double) l.hi);
+        }
+    }
     return e;
 }
 
@@ -362,6 +571,8 @@ std::unique_ptr<juce::XmlElement> PluginChain::toXml() const
     auto xml = std::make_unique<juce::XmlElement> ("CHAIN");
     for (int i = 0; i < size(); ++i)
         xml->addChildElement (slotToXml (i).release());
+    for (int r = 0; r < kRacks; ++r)
+        if (rackInUse (r)) xml->addChildElement (rackToXml (r).release());
     return xml;
 }
 
@@ -390,15 +601,97 @@ bool PluginChain::insertPluginFromXml (const juce::XmlElement& e, PluginHost& ho
     return true;
 }
 
+void PluginChain::restoreFromXml (const juce::XmlElement& xml, PluginHost& host, std::map<uint32_t, std::unique_ptr<PluginSlot>>& pool)
+{
+    // What is in the chain now goes into the pool first (the caller did this for chains it restores together).
+    for (auto& old : takeAll())
+        if (old->isPlugin()) pool[old->uid] = std::move (old);
+    std::vector<std::unique_ptr<PluginSlot>> list;
+    std::vector<const juce::XmlElement*> from;
+    for (auto* e : xml.getChildWithTagNameIterator ("SLOT"))
+    {
+        std::unique_ptr<PluginSlot> slot;
+        if (e->hasAttribute ("builtin"))
+        {
+            const auto f = fxFromId (e->getStringAttribute ("builtin"));
+            if (f == Fx::plugin) continue;
+            slot = std::make_unique<PluginSlot>();
+            slot->builtin = f;
+            slot->fxInstance = juce::jlimit (0, kFxInstances - 1, e->getIntAttribute ("instance", 0));
+        }
+        else if (auto it = pool.find ((uint32_t) e->getIntAttribute ("uid", 0)); it != pool.end())
+        {
+            slot = std::move (it->second);
+            pool.erase (it);
+        }
+        else
+        {
+            juce::PluginDescription d;
+            auto* de = e->getChildByName ("PLUGIN");
+            if (de == nullptr || ! d.loadFromXml (*de)) continue;
+            juce::String err;
+            auto inst = host.create (d, sr, block, err);
+            if (inst == nullptr) continue;
+            if (auto* st = e->getChildByName ("STATE"))
+            {
+                juce::MemoryBlock state;
+                if (state.fromBase64Encoding (st->getAllSubText())) inst->setStateInformation (state.getData(), (int) state.getSize());
+            }
+            preparePlugin (*inst);
+            slot = std::make_unique<PluginSlot>();
+            slot->instance = std::move (inst);
+            slot->description = d;
+            slot->takesMidi = slot->instance->acceptsMidi() || d.isInstrument;
+            slot->instrument = d.isInstrument || slot->instance->getTotalNumInputChannels() == 0;
+            if (const int uid = e->getIntAttribute ("uid", 0); uid > 0) slot->uid = (uint32_t) uid;
+            slot->watch();
+        }
+        if (slot->isPlugin() && ! e->hasAttribute ("builtin"))
+            if (auto* st = e->getChildByName ("STATE"); st != nullptr && slot->instance != nullptr)
+            {
+                // The same instance: only its state goes back if it differs (an edit in the plugin's window).
+                juce::MemoryBlock now, want;
+                slot->instance->getStateInformation (now);
+                if (want.fromBase64Encoding (st->getAllSubText()) && want != now)
+                    slot->instance->setStateInformation (want.getData(), (int) want.getSize());
+            }
+        if (slot->isPlugin()) slot->bypassed = e->getBoolAttribute ("bypass");
+        slot->rack = -1;
+        slot->links.clear();
+        list.push_back (std::move (slot));
+        from.push_back (e);
+    }
+    std::array<int, kRacks> same {};
+    for (int r = 0; r < kRacks; ++r) { same[(size_t) r] = r; racks[(size_t) r] = {}; }
+    putAll (std::move (list));
+    for (int i = 0; i < (int) from.size(); ++i)
+        if (from[(size_t) i]->hasAttribute ("rack")) slotRackFromXml (i, *from[(size_t) i], same);
+    for (auto* x : xml.getChildWithTagNameIterator ("RACK"))
+        rackFromXml (x->getIntAttribute ("index", -1), *x);
+    touch();
+}
+
 void PluginChain::fromXml (const juce::XmlElement& xml, PluginHost& host)
 {
     clear();
+    std::array<int, kRacks> same {};
+    for (int r = 0; r < kRacks; ++r)
+    {
+        same[(size_t) r] = r;
+        racks[(size_t) r] = {};
+        if (rackOn[(size_t) r] != nullptr) rackOn[(size_t) r]->reset();
+        for (auto* m : rackMacro[(size_t) r]) if (m != nullptr) m->reset();
+    }
     for (auto* e : xml.getChildWithTagNameIterator ("SLOT"))
     {
+        const int before = size();
         if (e->hasAttribute ("builtin"))
             addBuiltin (fxFromId (e->getStringAttribute ("builtin")), e->getIntAttribute ("instance", 0));
         else
             insertPluginFromXml (*e, host);
+        if (size() > before && e->hasAttribute ("rack")) slotRackFromXml (size() - 1, *e, same);
     }
+    for (auto* x : xml.getChildWithTagNameIterator ("RACK"))
+        rackFromXml (x->getIntAttribute ("index", -1), *x);
 }
 } // namespace hydra
