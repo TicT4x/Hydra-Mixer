@@ -57,6 +57,8 @@ Fx fxFromId (const juce::String&);
     parallel chains. A chain has up to kRacks of them; their on switch and macros are parameters ("in1.rack1.on",
     "in1.rack1.m1"), so MIDI, scenes and undo work on them. */
 constexpr int kRacks = 4, kMacros = 8;
+/** On switches for plugins as parameters ("in1.vst1.on" ..): a plugin gets one when its on switch is MIDI-learned. */
+constexpr int kPluginSwitches = 8;
 
 /** A parameter of a block turned by a macro of its rack. key: the parameter's id after the effect's part (".thr" for
     "in1.comp2.thr") so it survives another instance or channel; plugins: "@<parameter index>". lo / hi: normalised
@@ -99,6 +101,11 @@ struct PluginSlot
     static uint32_t nextUid() noexcept { static std::atomic<uint32_t> n { 0 }; return ++n; }
     int rack = -1;                                      // rack it belongs to (0..kRacks-1), -1 = none
     std::vector<MacroLink> links;                       // its parameters turned by the rack's macros (message thread)
+    /** Plugins: parameter of the chain (pluginOn) that mirrors bypassed, -1 = none (message thread). Given when the
+        on switch is MIDI-learned (PluginChain::switchFor), kept in the session (SLOT onSwitch). onSeen: version of
+        that parameter last applied (Engine::syncPluginSwitches). */
+    int onSwitch = -1;
+    uint32_t onSeen = 0;
 };
 
 /** Name and look of a rack (message thread); its on switch and macros are parameters (Engine). */
@@ -167,6 +174,11 @@ public:
     std::array<Param*, kRacks> rackOn {};
     std::array<std::array<Param*, kMacros>, kRacks> rackMacro {};
     std::array<RackInfo, kRacks> racks {};
+    /** On switches of plugins ("in1.vst1.on" ..), set once by the Engine; slots use them through onSwitch. */
+    std::array<Param*, kPluginSwitches> pluginOn {};
+    /** The parameter that switches plugin slot s on / off (MIDI learn, hotkeys); gives it a free one first.
+        nullptr if all are used. fresh: set when it was just given (old MIDI mappings on it should go). */
+    Param* switchFor (PluginSlot& s, bool* fresh = nullptr);
     /** Some block is in rack r. */
     bool rackInUse (int r) const noexcept;
     /** First rack no block is in, -1 if all are used. */
@@ -247,6 +259,8 @@ private:
     void processPlugin (PluginSlot&, float* l, float* r, int n, bool timed) noexcept;
     void changed() noexcept;   // under the lock: keeps racks in one piece, updates builtinMask, bumps version
     void tidyRacks() noexcept; // part of changed()
+    void tidySwitches() noexcept; // part of changed(): each plugin switch belongs to one slot
+    void readSwitch (PluginSlot&, const juce::XmlElement& slot);
 
     juce::SpinLock lock;
     std::atomic<uint64_t> builtinMask { 0 };

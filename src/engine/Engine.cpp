@@ -207,7 +207,7 @@ Engine::Engine()
 
     calibrateCycles();
     startTimerHz (10);
-    macroTimer.tick = [this] { updateRackMacros(); updateVoiceRacks(); };
+    macroTimer.tick = [this] { updateRackMacros(); updateVoiceRacks(); syncPluginSwitches(); };
     macroTimer.startTimerHz (50);
 }
 
@@ -526,6 +526,14 @@ void Engine::createFxParams (ChannelFx& c, const juce::String& p, const juce::St
             c.plugins.rackMacro[(size_t) r][(size_t) m] = &params.add (rp + "m" + juce::String (m + 1), rn + "Macro " + juce::String (m + 1),
                                                                     ParamType::Continuous, linRange (0, 100, 0.1f), 0.0f, " %");
     }
+    for (int k = 0; k < kPluginSwitches; ++k)
+    {
+        // On switch of a plugin, as a parameter (MIDI learn, hotkeys): "in1.vst1.on". The plugin's bypass is the
+        // state (saved with the chain); the parameter only mirrors it (syncPluginSwitches), so it is not saved.
+        auto& sw = params.addToggle (p + "vst" + juce::String (k + 1) + ".on", n + "Plugin Switch " + juce::String (k + 1), true);
+        sw.persistent = false;
+        c.plugins.pluginOn[(size_t) k] = &sw;
+    }
     c.fxBypass = &params.addToggle (p + "fx.bypass", n + "FX Bypass");
     c.fxPost   = &params.addToggle (p + "fx.post", n + "FX Post-Fader");
 }
@@ -603,6 +611,7 @@ void Engine::createParams()
     for (int a = 0; a < kMaxHwBuses; ++a) hwCodes.add (busLabel (hwBusIndex (a)));
     monBus = &params.addChoice ("mon.bus", "Monitor Output", hwCodes, 0);
     recorder.createParams (params);
+    soundboard.createParams (params);
 
     for (int k = 0; k < kMaxScenes; ++k)
     {
@@ -1064,6 +1073,7 @@ Engine::StreamHealth Engine::getStreamHealth (const IoTarget& t, bool input) con
     StreamHealth h;
     if (t.kind == IoTarget::Kind::None) return h;
     if (t.kind == IoTarget::Kind::Virtual) { h.state = StreamHealth::State::noDriver; return h; }
+    if (t.kind == IoTarget::Kind::Soundboard) { h.state = StreamHealth::State::ok; return h; }
     if (t.kind == IoTarget::Kind::Midi)
     {
         h.state = midiHub->isOpen (t.deviceName) ? StreamHealth::State::ok : StreamHealth::State::offline;
@@ -2161,6 +2171,31 @@ juce::String Engine::linkName (int ch, int slotIndex, const MacroLink& l) const
     return fxName (s->builtin) + ": " + l.key;
 }
 
+void Engine::syncPluginSwitches()
+{
+    // A moved switch parameter (MIDI, hotkey, scene of a mapping) switches its plugin; a plugin switched any other
+    // way (its ON button, remote, undo) moves the parameter, so LEDs / motor faders follow.
+    for (int ch = 0; ch < kNumChannels; ++ch)
+    {
+        if (! isFxChannel (ch)) continue;
+        auto& chain = chainFor (ch);
+        for (int i = 0; i < chain.size(); ++i)
+        {
+            auto* s = chain.getSlot (i);
+            if (! s->isPlugin() || ! juce::isPositiveAndBelow (s->onSwitch, kPluginSwitches)) continue;
+            auto* p = chain.pluginOn[(size_t) s->onSwitch];
+            if (p == nullptr) continue;
+            if (p->getVersion() != s->onSeen)
+            {
+                if (s->bypassed.load() == p->isOn()) s->bypassed = ! p->isOn();
+            }
+            else if (p->isOn() == s->bypassed.load())
+                p->set (s->bypassed.load() ? 0.0f : 1.0f, true);
+            s->onSeen = p->getVersion();
+        }
+    }
+}
+
 void Engine::updateRackMacros (bool force)
 {
     const auto count = Param::changeCount();
@@ -2639,6 +2674,7 @@ void Engine::ensureBuiltins()
 void Engine::setInputSource (int strip, const IoTarget& t)
 {
     inputs[(size_t) strip].source = t;
+    if (t.kind == IoTarget::Kind::Soundboard) soundboard.target->set (1.0f);   // the soundboard now plays on this input
     if (t.typeName == kAsioTypeName) asioRetryFailed();
     rebuildGraph();
 }
@@ -3112,6 +3148,7 @@ void Engine::timerCallback()
     for (auto& t : recTracks) t.transpose.tick (callbackCount.load(), running, sampleRate);
     updateDropoutLogs();
     updateGlitchGuard();
+    soundboard.tick();
     for (auto& s : inputs)   // instrument channels: is their MIDI keyboard there? (processChunk skips them if not)
         s.midiOnline.store (s.midiDevice.isEmpty() || midiHub->isOpen (s.midiDevice), std::memory_order_relaxed);
     calibrateCycles();
@@ -3263,6 +3300,8 @@ void Engine::audioDeviceAboutToStart (juce::AudioIODevice* d)
     }
     lastPlayRoute.fill (0.0f);
     recorder.setSampleRate (sampleRate);
+    soundboard.setSampleRate (sampleRate);
+    soundboard.lastRoute.fill (0.0f);
     for (auto& b : buses)
     {
         prepareFx (b);
@@ -3565,6 +3604,34 @@ void Engine::processChunk (const Graph& g, const float* const* in, int numIn, fl
         busOpen[(size_t) b] = busUsed[(size_t) b] && ! (bus.mute->isOn() && bus.lastGain == 0.0f);
     }
 
+    // 1b. Soundboard: its mix goes to its outputs, or to the inputs that have it as their source (2.); pads with
+    //     outputs of their own add straight into those buses.
+    const bool sbToInput = soundboard.target->get() >= 0.5f;
+    {
+        float* sbL[kMaxBuses];
+        float* sbR[kMaxBuses];
+        for (int b = 0; b < kMaxBuses; ++b)
+        {
+            const bool on = buses[(size_t) b].active->isOn();
+            sbL[b] = on ? buses[(size_t) b].l.data() : nullptr;
+            sbR[b] = on ? buses[(size_t) b].r.data() : nullptr;
+        }
+        if (soundboard.render (n, sbL, sbR) && ! sbToInput)
+        {
+            for (int b = 0; b < kMaxBuses; ++b)
+            {
+                const float target = soundboard.out[(size_t) b]->isOn() && sbL[b] != nullptr ? 1.0f : 0.0f;
+                const float prev = soundboard.lastRoute[(size_t) b];
+                if (target == 0.0f && prev == 0.0f) continue;
+                dsp::addRamp (buses[(size_t) b].l.data(), soundboard.getMixL(), n, prev, target);
+                dsp::addRamp (buses[(size_t) b].r.data(), soundboard.getMixR(), n, prev, target);
+                soundboard.lastRoute[(size_t) b] = target;
+            }
+        }
+        else
+            soundboard.lastRoute.fill (0.0f);
+    }
+
     // 2. Input strips -> bus sums.
     const int micTap = micTapInput.load (std::memory_order_relaxed);
     const bool recInputs = recorder.wantsInputs();
@@ -3586,6 +3653,11 @@ void Engine::processChunk (const Graph& g, const float* const* in, int numIn, fl
         {
             L = m.s->channel (m.ch);
             R = m.mono ? L : m.s->channel (m.chR);
+        }
+        else if (m.kind == IoTarget::Kind::Soundboard)
+        {
+            L = sbToInput ? soundboard.getMixL() : silence.data();
+            R = sbToInput ? soundboard.getMixR() : silence.data();
         }
         // The channel's device is not connected: its stream is missing or failed (unplugged, not there, driver gone),
         // idle (captured app not running, no Hydra Link sender), or its MIDI keyboard is gone. Then nothing is

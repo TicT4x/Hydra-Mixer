@@ -314,6 +314,7 @@ public:
 
         poller = std::make_unique<ParamPoller>();
         engine = std::make_unique<Engine>();
+        engine->soundboard.tidyOnLoad = true;   // only the app keeps the library tidy (tests load sessions too)
         midi = std::make_unique<MidiMapper> (engine->params);
         // While a bus is selected (SEL), MIDI faders of the input levels drive the sends to that bus.
         midi->redirect = [e = engine.get()] (Param* p) { return e->faderTarget (p); };
@@ -693,7 +694,7 @@ private:
         for (auto& b : engine->buses)  k << '|' << b.name << ':' << b.icon << ':' << (int) b.plugins.getVersion() << ':' << (int) b.correction.getVersion();
         k << '|' << (int) midi->mapVersion.load() << '|' << (int) hotkeys->version.load()
           << '|' << (int) session->prefsVersion.load() << '|' << (int) engine->recorder.stateVersion.load()
-          << '|' << (int) session->scenes.version.load();
+          << '|' << (int) session->scenes.version.load() << '|' << (int) engine->soundboard.version.load();
         return k;
     }
 

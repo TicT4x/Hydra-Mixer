@@ -87,7 +87,7 @@ juce::String pluginFacts (int ins, int outs, bool midi, double latencyMs);
 class PluginCard final : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    PluginCard (PluginSlot& s, juce::Colour a);
+    PluginCard (UiContext& c, PluginChain& chain, PluginSlot& s, juce::Colour a);
     void refresh();
     void resized() override;
     void openEditor();
@@ -97,7 +97,8 @@ public:
     Section section;
 
 private:
-    /** ON / OFF of the plugin (its bypass flag; not a parameter, so not MIDI-learnable): drawn like a block's ON toggle. */
+    /** ON / OFF of the plugin when the chain has no free switch parameter left (all kPluginSwitches used): its bypass
+        flag, drawn like a block's ON toggle, not MIDI-learnable. Otherwise onToggle (a parameter, see below). */
     struct Switch final : juce::Component, juce::SettableTooltipClient
     {
         std::function<bool()> isOn;
@@ -145,6 +146,9 @@ private:
     PluginSlot& slot;
     juce::Colour accent;
     Switch bypass;
+    /** The plugin's on switch as a parameter ("in1.vst1.on", PluginChain::switchFor): MIDI learn, hotkeys, learn
+        mode like every ON toggle (2.12., wish of a user with a nanoKONTROL2). Engine::syncPluginSwitches applies it. */
+    std::unique_ptr<Toggle> onToggle;
     Plate plate { *this };
 };
 
@@ -1210,7 +1214,7 @@ private:
             const int ui = (int) units.size();
             if (slot->isPlugin())
             {
-                auto card = std::make_unique<PluginCard> (*slot, colour);
+                auto card = std::make_unique<PluginCard> (ctx, chain, *slot, colour);
                 chainControls (card->section, i, ui);   // drag, remove, menu: like every block
                 u.section = &card->section;
                 u.width = card->preferredWidth();
@@ -1830,18 +1834,30 @@ private:
     VBlank fadeVBlank { this, [this] (double t) { fadeFrame (t); } };
 };
 
-PluginCard::PluginCard (PluginSlot& s, juce::Colour a)
+PluginCard::PluginCard (UiContext& c, PluginChain& chain, PluginSlot& s, juce::Colour a)
     : section (s.instance->getName(), a), slot (s), accent (a)
 {
     addAndMakeVisible (section);
     section.tag = s.description.isInstrument || s.instance->getTotalNumInputChannels() == 0 ? "INSTRUMENT" : "VST3";
     section.enableGear ([this] { openEditor(); });
     section.gear.setTooltip ("Open the plugin's window (or double-click the block)");
-    bypass.colour = a;
-    bypass.isOn = [this] { return ! slot.bypassed.load(); };
-    bypass.onClick = [this] { slot.bypassed = ! slot.bypassed.load(); refresh(); };
-    bypass.setTooltip ("Switch the plugin on / off (bypass)");
-    section.addAndMakeVisible (bypass);
+    bool fresh = false;
+    if (auto* p = chain.switchFor (s, &fresh))
+    {
+        // A switch that just came to this plugin may still carry the MIDI / key of a plugin removed before.
+        if (fresh) { c.midi.removeMappingsFor (p); c.hotkeys.remove (p); }
+        onToggle = std::make_unique<Toggle> (c, *p, "ON", a);
+        onToggle->setTooltip ("Switch the plugin on / off (bypass). Right-click: MIDI Learn, keyboard shortcut");
+        section.addAndMakeVisible (*onToggle);
+    }
+    else
+    {
+        bypass.colour = a;
+        bypass.isOn = [this] { return ! slot.bypassed.load(); };
+        bypass.onClick = [this] { slot.bypassed = ! slot.bypassed.load(); refresh(); };
+        bypass.setTooltip ("Switch the plugin on / off (bypass)");
+        section.addAndMakeVisible (bypass);
+    }
     section.addAndMakeVisible (plate);
     plate.setTooltip ("Click: open the plugin's window. Drag: move it in the chain. Right-click: copy, cut, paste, duplicate, delete.");
     refresh();
@@ -1861,6 +1877,7 @@ void PluginCard::resized()
 {
     section.setBounds (getLocalBounds());
     bypass.setBounds (section.headerSlot());
+    if (onToggle != nullptr) onToggle->setBounds (section.headerSlot());
     plate.setBounds (section.content().withTrimmedTop (2));
 }
 

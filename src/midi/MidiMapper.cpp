@@ -12,6 +12,7 @@ juce::String MidiMapping::modeName (Mode m)
         case Mode::Toggle:    return "Toggle";
         case Mode::Momentary: return "Momentary";
         case Mode::Relative:  return "Relative (Encoder)";
+        case Mode::ToggleHold: return "Toggle + Momentary";
     }
     return {};
 }
@@ -366,7 +367,18 @@ void MidiMapper::setMappingMode (int index, MidiMapping::Mode mode)
     const juce::ScopedLock sl (lock);
     ++mapVersion;
     if (juce::isPositiveAndBelow (index, (int) mappings.size()))
+    {
         mappings[(size_t) index].mode = mode;
+        mappings[(size_t) index].pressedAt = -1.0;
+    }
+}
+
+void MidiMapper::setModeForParam (const Param* p, MidiMapping::Mode mode)
+{
+    const juce::ScopedLock sl (lock);
+    ++mapVersion;
+    for (auto& m : mappings)
+        if (m.param == p) { m.mode = mode; m.pressedAt = -1.0; }
 }
 
 void MidiMapper::setMappingInvert (int index, bool inv)
@@ -491,6 +503,18 @@ void MidiMapper::handleIncomingMidiMessage (juce::MidiInput* sourceDev, const ju
                 if (press)   p.set (m.invert ? p.range.start : p.range.end, true);
                 if (release) p.set (m.invert ? p.range.end : p.range.start, true);
                 break;
+            case MidiMapping::Mode::ToggleHold:
+            {
+                // Tap: switches and stays. Held longer: switches back when let go (push to talk on a mute).
+                const double now = juce::Time::getMillisecondCounterHiRes();
+                if (press && m.pressedAt < 0.0) { p.toggle (true); m.pressedAt = now; }
+                else if (release && m.pressedAt >= 0.0)
+                {
+                    if (now - m.pressedAt >= MidiMapping::kHoldMs) p.toggle (true);
+                    m.pressedAt = -1.0;
+                }
+                break;
+            }
             case MidiMapping::Mode::Relative:
             {
                 int delta = src == MidiMapping::Source::CC ? (raw < 64 ? raw : raw - 128) : 0;
@@ -511,8 +535,7 @@ void MidiMapper::sendFeedback (MidiMapping& m, bool force)
     const auto& p = *targetOf (m);
     const int ch = m.channel == 0 ? 1 : m.channel;
     int raw;
-    const bool isSwitch = m.mode == MidiMapping::Mode::Toggle || m.mode == MidiMapping::Mode::Momentary;
-    if (isSwitch)
+    if (m.isSwitch())
         raw = (p.getNormalised() >= 0.5f) != m.invert ? 127 : 0;
     else
     {
@@ -641,7 +664,7 @@ void MidiMapper::fromXml (const juce::XmlElement& xml)
             m.channel = e->getIntAttribute ("channel");
             m.source = (MidiMapping::Source) juce::jlimit (0, 2, e->getIntAttribute ("source"));
             m.number = e->getIntAttribute ("number");
-            m.mode = (MidiMapping::Mode) juce::jlimit (0, 3, e->getIntAttribute ("mode"));
+            m.mode = (MidiMapping::Mode) juce::jlimit (0, MidiMapping::kNumModes - 1, e->getIntAttribute ("mode"));
             m.invert = e->getBoolAttribute ("invert");
             m.minN = (float) juce::jlimit (0.0, 1.0, e->getDoubleAttribute ("min", 0.0));
             m.maxN = (float) juce::jlimit (0.0, 1.0, e->getDoubleAttribute ("max", 1.0));

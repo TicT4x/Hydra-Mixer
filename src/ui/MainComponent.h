@@ -200,6 +200,7 @@ public:
     void openLatencyFinder();
     void openRecorderWindow();
     void openDspView();
+    void openSoundboard();
     void openSyncDelay();
     void openCableManager();
     void openCameraWindow();
@@ -338,7 +339,7 @@ private:
     uint32_t shownUpdate = ~0u;
     bool installWhenReady = false;   // "Update now": install as soon as the download is done
 
-    std::unique_ptr<ToolWindow> settingsWindow, midiWindow, eqWindow, latencyWindow, dspWindow, syncWindow, deviceWindow, corrWindow, panelWindow, cableWindow, recorderWindow, cameraWindow, dashWindow;
+    std::unique_ptr<ToolWindow> settingsWindow, midiWindow, eqWindow, latencyWindow, dspWindow, syncWindow, deviceWindow, corrWindow, panelWindow, cableWindow, recorderWindow, cameraWindow, dashWindow, soundboardWindow;
     int shownSelBus = -1;     // bus selected with SEL as shown by the input faders
     uint32_t shownLayout = 0; // engine channel layout the strips were built for
     float uiScale = 1.0f;

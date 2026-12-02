@@ -2361,8 +2361,10 @@ struct MidiMapPanel::Row : juce::Component
         addAndMakeVisible (mode);
         addAndMakeVisible (invert);
         addAndMakeVisible (remove);
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < MidiMapping::kNumModes; ++i)
             mode.addItem (MidiMapping::modeName ((MidiMapping::Mode) i), i + 1);
+        mode.setTooltip ("Toggle: each press switches. Momentary: on while held. Toggle + Momentary: a tap switches, "
+                         "holding switches back when you let go");
         mode.onChange = [this] { owner.ctx.midi.setMappingMode (row, (MidiMapping::Mode) (mode.getSelectedId() - 1)); };
         invert.setButtonText ("Invert");
         invert.onClick = [this] { owner.ctx.midi.setMappingInvert (row, invert.getToggleState()); };

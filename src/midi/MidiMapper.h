@@ -7,7 +7,11 @@ namespace hydra
 struct MidiMapping
 {
     enum class Source { CC = 0, Note, PitchBend };
-    enum class Mode { Absolute = 0, Toggle, Momentary, Relative };
+    /** ToggleHold (2.12.): a tap switches like Toggle, holding longer than kHoldMs switches back on release
+        (like Momentary): one button for both. Stored as its number, so new modes go at the end. */
+    enum class Mode { Absolute = 0, Toggle, Momentary, Relative, ToggleHold };
+    static constexpr int kNumModes = 5;
+    static constexpr double kHoldMs = 300.0;
 
     juce::String paramId;
     Param* param = nullptr;
@@ -21,8 +25,9 @@ struct MidiMapping
     float maxN = 1.0f;        //   (e.g. fader -inf..0 dB instead of -inf..+12 dB)
     int lastSent = -1;        // feedback de-duplication (MIDI value)
     Param* lastTarget = nullptr; // feedback: parameter the value was last sent for (see MidiMapper::redirect)
+    double pressedAt = -1.0;     // ToggleHold: time of the press (ms), -1 = not held
 
-    bool isSwitch() const noexcept { return mode == Mode::Toggle || mode == Mode::Momentary; }
+    bool isSwitch() const noexcept { return mode == Mode::Toggle || mode == Mode::Momentary || mode == Mode::ToggleHold; }
     bool hasCustomRange() const noexcept { return minN != 0.0f || maxN != 1.0f; }
     /** Maps a 0..1 controller position into the configured range. */
     float toParam (float n) const noexcept { return minN + n * (maxN - minN); }
@@ -104,6 +109,8 @@ public:
     void removeMappingsFor (const Param* p);
     void removeMapping (int index);
     void setMappingMode (int index, MidiMapping::Mode m);
+    /** Mode of every mapping of a parameter (right-click menu of a switch). */
+    void setModeForParam (const Param* p, MidiMapping::Mode m);
     void setMappingInvert (int index, bool inv);
     void setMappingRange (int index, float minN, float maxN);
     /** Changes the range of every mapping of a parameter. Pass a negative value to keep that end. */
@@ -125,6 +132,9 @@ public:
 
     std::unique_ptr<juce::XmlElement> toXml() const;
     void fromXml (const juce::XmlElement& xml);
+
+    /** Tests: a message as if it came from an input. */
+    void handleForTest (const juce::MidiMessage& m) { handleIncomingMidiMessage (nullptr, m); }
 
     /** Last raw MIDI event seen (for the UI's activity indicator). */
     std::atomic<uint32_t> activity { 0 };

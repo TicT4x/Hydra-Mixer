@@ -41,6 +41,7 @@ juce::String IoTarget::describe() const
             const auto s = net::Source::parse (deviceName);
             return "Network: " + s.stream + " from " + s.sender;
         }
+        case Kind::Soundboard: return "Soundboard";
         case Kind::Midi:     return "MIDI: " + deviceName + (channel > 0 ? " (ch " + juce::String (channel) + ")" : juce::String());
         case Kind::None:
         default:             return "- none -";
@@ -134,7 +135,7 @@ IoTarget IoTarget::fromXml (const juce::XmlElement* e)
 {
     IoTarget t;
     if (e == nullptr) return t;
-    t.kind = (Kind) juce::jlimit (0, (int) Kind::Midi, e->getIntAttribute ("kind"));
+    t.kind = (Kind) juce::jlimit (0, (int) Kind::Soundboard, e->getIntAttribute ("kind"));
     t.typeName = e->getStringAttribute ("type");
     t.deviceName = e->getStringAttribute ("device");
     t.channel = e->getIntAttribute ("channel");

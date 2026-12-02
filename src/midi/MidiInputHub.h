@@ -11,6 +11,8 @@ namespace hydra::midi
     A device that leaves the system (unplugged, switched off, USB reset) is closed and opened again when it is back
     (28.11.: a drum module stayed silent until Hydra was restarted, because the hub kept the dead handle). Checked
     every 2 s; hydra.log says when the first message of an opened device came (or that none came in 20 s).
+    A device that turns up while Hydra runs is opened only after Windows has listed it for kSettleMs (2.12.: the
+    APC mini came back after a USB reset with a new endpoint, was opened in the same tick and stayed silent).
     Shared by its holders (juce::SharedResourcePointer<InputHub>): it lives as long as one of them does. */
 class InputHub final : private juce::MidiInputCallback, private juce::Timer
 {
@@ -28,7 +30,9 @@ public:
 private:
     void handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage&) override;
     void timerCallback() override;
-    void openMissing();
+    /** settle: open only devices Windows has listed for kSettleMs (hotplug); false = open at once (start, by hand). */
+    void openMissing (bool settle);
+    static constexpr double kSettleMs = 3000.0;
     /** Closes the open devices Windows does not list any more (they are opened again once they are back). */
     void closeVanished();
     void close (std::vector<std::unique_ptr<juce::MidiInput>>& inputs);
@@ -41,6 +45,7 @@ private:
         std::atomic<uint32_t> messages { 0 };   // since it was opened (MIDI thread counts)
         double openedAt = 0.0;
         bool reported = false;                  // hydra.log: first message / nothing yet
+        double listedSince = 0.0;               // closed: since when Windows lists it (0 = not listed)
         std::vector<juce::MidiInputCallback*> listeners;
     };
     mutable juce::CriticalSection lock;   // listeners (message thread changes, MIDI threads call them)

@@ -7,7 +7,8 @@ namespace hydra
 /** Where a strip gets its audio from / where a bus sends its audio to. */
 struct IoTarget
 {
-    enum class Kind { None = 0, Master, Device, Loopback, Virtual, App, Network, Midi };   // numbers are stored in session.xml
+    enum class Kind { None = 0, Master, Device, Loopback, Virtual, App, Network, Midi, Soundboard };   // numbers are stored in session.xml
+                             // (Soundboard: an input that carries Hydra's soundboard, engine/Soundboard.h)
 
     Kind kind = Kind::None;
     juce::String typeName;   // JUCE device type ("Windows Audio (Low Latency Mode)", ...)

@@ -141,6 +141,7 @@ uint64_t Session::stateVersion() const
     mix (midi.mapVersion.load());
     if (hotkeys != nullptr) mix (hotkeys->version.load());
     mix (scenes.version.load());
+    mix (engine.soundboard.version.load());
     mix ((uint64_t) engine.recorder.folder.getFullPathName().hashCode64() + (uint64_t) engine.recorder.bitDepth);
     return h;
 }
@@ -163,6 +164,7 @@ std::shared_ptr<juce::XmlElement> Session::stateXml() const
     root->addChildElement (midi.toXml().release());
     if (hotkeys != nullptr) root->addChildElement (hotkeys->toXml().release());
     root->addChildElement (scenes.toXml().release());
+    root->addChildElement (engine.soundboard.toXml().release());
     auto* rec = root->createNewChildElement ("RECORDER");   // where it records to and in which format
     rec->setAttribute ("folder", engine.recorder.folder.getFullPathName());
     rec->setAttribute ("bits", engine.recorder.bitDepth);
@@ -229,6 +231,7 @@ juce::String Session::describeChange (const juce::XmlElement& before, const juce
     if (! sameChild (&before, &after, "HOTKEYS")) what.add ("Shortcuts");
     if (! sameChild (&before, &after, "SCENES")) what.add ("Scenes");
     if (! sameChild (&before, &after, "RECORDER")) what.add ("Recorder folder / format");
+    if (! sameChild (&before, &after, "SOUNDBOARD")) what.add ("Soundboard");
     if (what.isEmpty()) return {};
     return what[0] + (what.size() > 1 ? "  (+" + juce::String (what.size() - 1) + " more)" : juce::String());
 }
@@ -301,6 +304,12 @@ void Session::restoreState (const juce::XmlElement& target, const juce::XmlEleme
     if (auto* mx = target.getChildByName ("MIDI"); mx != nullptr && ! sameChild (&target, &current, "MIDI")) midi.fromXml (*mx);
     if (auto* hk = target.getChildByName ("HOTKEYS"); hk != nullptr && hotkeys != nullptr && ! sameChild (&target, &current, "HOTKEYS")) hotkeys->fromXml (*hk);
     if (auto* sc = target.getChildByName ("SCENES"); sc != nullptr && ! sameChild (&target, &current, "SCENES")) scenes.fromXml (*sc, false);
+    if (auto* sb = target.getChildByName ("SOUNDBOARD"); sb != nullptr && ! sameChild (&target, &current, "SOUNDBOARD"))
+    {
+        const int page = engine.soundboard.page;   // the page shown is no part of an undo step
+        engine.soundboard.fromXml (sb);
+        engine.soundboard.page = page;
+    }
     if (auto* rec = target.getChildByName ("RECORDER"))
     {
         const auto folder = rec->getStringAttribute ("folder");
@@ -419,6 +428,7 @@ bool Session::save (const juce::File& f) const
     if (hotkeys != nullptr)
         root.addChildElement (hotkeys->toXml().release());
     root.addChildElement (scenes.toXml().release());
+    root.addChildElement (engine.soundboard.toXml (true).release());
 
     // Write atomically so a crash mid-save never destroys the session.
     auto tmp = f.getSiblingFile (f.getFileName() + ".tmp");
@@ -622,6 +632,8 @@ bool Session::load (const juce::File& f)
     }
     if (auto* sc = root->getChildByName ("SCENES")) scenes.fromXml (*sc, false);
     else                                            scenes.clear();
+    engine.soundboard.fromXml (root->getChildByName ("SOUNDBOARD"));
+    if (engine.soundboard.tidyOnLoad) engine.soundboard.tidyLibrary();   // sounds still elsewhere are copied in, unused copies go to the recycle bin
 
     return true;
 }

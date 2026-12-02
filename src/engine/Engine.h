@@ -16,6 +16,7 @@
 #include "Transpose.h"
 #include "PluginChain.h"
 #include "Recorder.h"
+#include "Soundboard.h"
 #include "RoomMeasure.h"
 #include "midi/MidiInputHub.h"
 
@@ -610,6 +611,8 @@ public:
     /** Tracks of the multitrack recorder (channels kRecTrackBase + t). Used while a recorder project is loaded. */
     std::array<RecTrack, kMaxRecTracks> recTracks;
     Recorder recorder;
+    /** Soundboard (engine/Soundboard.h): pads that play sound files, mixed in before the inputs. */
+    Soundboard soundboard;
 
     /** Stems: GPU setting per model (stems.<model>.auto, stems.<model>.gpu in %), the same for every channel. */
     std::array<Param*, stems::kNumModels> stemsAuto {}, stemsGpu {};
@@ -903,6 +906,8 @@ public:
     /** Turns the parameters linked to macros that moved since the last call (50 Hz timer; tests call it directly).
         Only does work after a parameter changed. force: apply every link (a link was just made). */
     void updateRackMacros (bool force = false);
+    /** Plugin on switches (PluginSlot::onSwitch) <-> their slot's bypass, both ways (macro timer, 50 Hz). */
+    void syncPluginSwitches();
     /** The parameter a link of slot i turns (built-in effects; nullptr for plugins and keys that do not exist). */
     Param* linkTarget (int channel, int slotIndex, const juce::String& key) const;
     /** Slot of the channel's chain whose built-in effect owns p and the link key of p (".thr"); -1 if none. */

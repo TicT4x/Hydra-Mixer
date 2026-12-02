@@ -36,7 +36,7 @@ void InputHub::addListener (const juce::String& name, juce::MidiInputCallback* l
         d->listeners.push_back (listener);
         devices.push_back (std::move (d));
     }
-    openMissing();
+    openMissing (false);
 }
 
 void InputHub::removeListener (const juce::String& name, juce::MidiInputCallback* listener)
@@ -103,10 +103,10 @@ void InputHub::reopenAll()
     }
     if (! all.empty()) logLine ("midi: closing and opening " + juce::String ((int) all.size()) + " input(s) again (by hand)");
     close (all);
-    openMissing();
+    openMissing (false);
 }
 
-void InputHub::openMissing()
+void InputHub::openMissing (bool settle)
 {
     juce::StringArray missing;
     {
@@ -117,35 +117,48 @@ void InputHub::openMissing()
     if (missing.isEmpty()) return;
 
     const auto available = juce::MidiInput::getAvailableDevices();
+    const double now = juce::Time::getMillisecondCounterHiRes();
     for (auto& name : missing)
-        for (auto& info : available)
+    {
+        const auto info = std::find_if (available.begin(), available.end(),
+                                        [&] (const juce::MidiDeviceInfo& i) { return i.name == name; });
+        bool due = true;
         {
-            if (info.name != name) continue;
-            auto in = juce::MidiInput::openDevice (info.identifier, this);
-            if (in == nullptr) break;
+            const juce::ScopedLock sl (lock);
+            for (auto& d : devices)
             {
-                const juce::ScopedLock sl (lock);
-                for (auto& d : devices)
-                    if (d->name == name && d->input == nullptr)
-                    {
-                        d->identifier = info.identifier;
-                        d->messages = 0;
-                        d->openedAt = juce::Time::getMillisecondCounterHiRes();
-                        d->reported = false;
-                        d->input = std::move (in);
-                        d->input->start();
-                        logLine ("midi: opened " + name);
-                        break;
-                    }
+                if (d->name != name || d->input != nullptr) continue;
+                if (info == available.end()) d->listedSince = 0.0;
+                else if (d->listedSince == 0.0) d->listedSince = now;
+                due = ! settle || (d->listedSince > 0.0 && now - d->listedSince >= kSettleMs);
+                break;
             }
-            break;
         }
+        if (info == available.end() || ! due) continue;
+
+        auto in = juce::MidiInput::openDevice (info->identifier, this);
+        if (in == nullptr) continue;
+        const juce::ScopedLock sl (lock);
+        for (auto& d : devices)
+            if (d->name == name && d->input == nullptr)
+            {
+                d->identifier = info->identifier;
+                d->messages = 0;
+                d->openedAt = now;
+                d->reported = false;
+                d->listedSince = 0.0;
+                d->input = std::move (in);
+                d->input->start();
+                logLine ("midi: opened " + name);
+                break;
+            }
+    }
 }
 
 void InputHub::timerCallback()
 {
     closeVanished();
-    openMissing();
+    openMissing (true);
     const double now = juce::Time::getMillisecondCounterHiRes();
     const juce::ScopedLock sl (lock);
     for (auto& d : devices)

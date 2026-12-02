@@ -1,5 +1,6 @@
 #include "UiWatch.h"
 #include "MainComponent.h"
+#include "SoundboardView.h"
 #include "CableManager.h"
 #include "RecorderWindow.h"
 #include "CameraView.h"
@@ -592,6 +593,10 @@ MainComponent::MainComponent (Engine& engine, MidiMapper& midi, Hotkeys& hotkeys
     ctx.learnModeChanged = [this] { top.update(); repaint(); };
     ctx.armHotkey = [this] (Param& p)
     {
+        // A soundboard pad's trigger: captured in the soundboard window, which stays in front.
+        if (p.id.startsWith ("sb.") && soundboardWindow != nullptr && soundboardWindow->isVisible())
+            if (auto* sbv = dynamic_cast<SoundboardView*> (soundboardWindow->getContentComponent()); sbv != nullptr && sbv->captureShortcutFor (p))
+                return;
         hotkeyTarget = &p;
         ctx.hotkeys.setSuspended (true); // so already used global shortcuts can be captured too
         ctx.hotkeys.setMouseCapture ([this] (const juce::KeyPress& k) { assignCapturedKey (k); }); // mouse buttons 3-5
@@ -1357,6 +1362,7 @@ void MainComponent::showToolsMenu()
     m.addSectionHeader ("Tools");
     m.addItem ("Scenes   (Ctrl+Alt+S)", true, scenePanelOpen(), run (&MainComponent::toggleSceneEditor));
     m.addItem ("Effect Browser   (Ctrl+Alt+B)", true, browserOpen(), run (&MainComponent::toggleEffectBrowser));
+    m.addItem ("Soundboard...", run (&MainComponent::openSoundboard));
     m.addSeparator();
     m.addItem ("MIDI Learn Mode", true, ctx.learnMode, run (&MainComponent::toggleLearnMode));
     m.addItem ("MIDI Map...", run (&MainComponent::openMidiMap));
@@ -1449,6 +1455,17 @@ void MainComponent::openDspView()
     dspWindow->setResizeLimits (760, 480, 8000, 4000);
     dspWindow->setVisible (true);
     dspWindow->toFront (true);
+}
+
+void MainComponent::openSoundboard()
+{
+    if (soundboardWindow == nullptr)
+    {
+        makeToolWindow (soundboardWindow, "Hydra Mixer - Soundboard", new SoundboardView (ctx), 1180, 760);
+        soundboardWindow->setResizeLimits (760, 560, 8000, 4000);
+    }
+    soundboardWindow->setVisible (true);
+    soundboardWindow->toFront (true);
 }
 
 void MainComponent::openSyncDelay()

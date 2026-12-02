@@ -280,6 +280,18 @@ void ParamControl::showMenu()
         hasContinuous |= ! mp.isSwitch();
     }
     m.addItem (2, "Clear MIDI Mapping", ! maps.empty());
+    bool hasSwitch = false;
+    for (auto& mp : maps) hasSwitch |= mp.isSwitch();
+    if (hasSwitch && param.type == ParamType::Toggle)
+    {
+        // How a MIDI button switches it (2.12.): pick it here instead of in the MIDI map.
+        const auto cur = maps.front().mode;
+        juce::PopupMenu modes;
+        modes.addItem (30, "Toggle  (each press switches)", true, cur == MidiMapping::Mode::Toggle);
+        modes.addItem (31, "Momentary  (on while held)", true, cur == MidiMapping::Mode::Momentary);
+        modes.addItem (32, "Toggle + Momentary  (tap switches, hold switches back on release)", true, cur == MidiMapping::Mode::ToggleHold);
+        m.addSubMenu ("MIDI Button Mode", modes);
+    }
 
     if (Hotkeys::canAssign (param))
     {
@@ -329,6 +341,9 @@ void ParamControl::showMenu()
         if (r == 14) self.ctx.midi.setRangeForParam (&self.param, 0.0f, 1.0f);
         if (r == 20 && self.ctx.armHotkey) self.ctx.armHotkey (self.param);
         if (r == 21) self.ctx.hotkeys.remove (&self.param);
+        if (r == 30) self.ctx.midi.setModeForParam (&self.param, MidiMapping::Mode::Toggle);
+        if (r == 31) self.ctx.midi.setModeForParam (&self.param, MidiMapping::Mode::Momentary);
+        if (r == 32) self.ctx.midi.setModeForParam (&self.param, MidiMapping::Mode::ToggleHold);
         self.pollParams();
     });
 }

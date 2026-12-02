@@ -148,9 +148,57 @@ bool PluginChain::isVoiceRack (int r) const noexcept
     return s != nullptr && s->builtin == Fx::voice;
 }
 
+Param* PluginChain::switchFor (PluginSlot& s, bool* fresh)
+{
+    if (fresh != nullptr) *fresh = false;
+    if (! s.isPlugin()) return nullptr;
+    if (juce::isPositiveAndBelow (s.onSwitch, kPluginSwitches)) return pluginOn[(size_t) s.onSwitch];
+    for (int k = 0; k < kPluginSwitches; ++k)
+    {
+        if (pluginOn[(size_t) k] == nullptr) continue;
+        bool used = false;
+        for (auto& o : slots) used |= o->onSwitch == k;
+        if (used) continue;
+        auto* p = pluginOn[(size_t) k];
+        s.onSwitch = k;
+        p->set (s.bypassed.load() ? 0.0f : 1.0f, true);
+        s.onSeen = p->getVersion();
+        if (fresh != nullptr) *fresh = true;
+        return p;
+    }
+    return nullptr;
+}
+
+void PluginChain::tidySwitches() noexcept
+{
+    // Each switch belongs to one plugin of the chain (a pasted copy does not take the original's).
+    std::array<bool, kPluginSwitches> taken {};
+    for (auto& s : slots)
+    {
+        if (! s->isPlugin() || ! juce::isPositiveAndBelow (s->onSwitch, kPluginSwitches) || taken[(size_t) s->onSwitch])
+        {
+            s->onSwitch = -1;
+            continue;
+        }
+        taken[(size_t) s->onSwitch] = true;
+    }
+}
+
+void PluginChain::readSwitch (PluginSlot& s, const juce::XmlElement& e)
+{
+    const int k = e.getIntAttribute ("onSwitch", -1);
+    s.onSwitch = juce::isPositiveAndBelow (k, kPluginSwitches) && pluginOn[(size_t) k] != nullptr ? k : -1;
+    if (s.onSwitch >= 0)
+    {
+        // The parameter follows the slot (Engine::syncPluginSwitches sees it differ and sets it).
+        s.onSeen = pluginOn[(size_t) s.onSwitch]->getVersion();
+    }
+}
+
 void PluginChain::changed() noexcept
 {
     tidyRacks();
+    tidySwitches();
     uint64_t mask = 0;
     bool instrument = false;
     for (auto& s : slots)
@@ -544,6 +592,7 @@ std::unique_ptr<juce::XmlElement> PluginChain::slotToXml (int index) const
     else
     {
         e->setAttribute ("bypass", s->bypassed.load());
+        if (s->onSwitch >= 0) e->setAttribute ("onSwitch", s->onSwitch);
         e->setAttribute ("uid", (int) s->uid);   // undo finds the instance by it (a new one gets a new uid)
         if (auto d = s->description.createXml())
             e->addChildElement (d.release());
@@ -655,7 +704,7 @@ void PluginChain::restoreFromXml (const juce::XmlElement& xml, PluginHost& host,
                 if (want.fromBase64Encoding (st->getAllSubText()) && want != now)
                     slot->instance->setStateInformation (want.getData(), (int) want.getSize());
             }
-        if (slot->isPlugin()) slot->bypassed = e->getBoolAttribute ("bypass");
+        if (slot->isPlugin()) { slot->bypassed = e->getBoolAttribute ("bypass"); readSwitch (*slot, *e); }
         slot->rack = -1;
         slot->links.clear();
         list.push_back (std::move (slot));
@@ -687,10 +736,11 @@ void PluginChain::fromXml (const juce::XmlElement& xml, PluginHost& host)
         const int before = size();
         if (e->hasAttribute ("builtin"))
             addBuiltin (fxFromId (e->getStringAttribute ("builtin")), e->getIntAttribute ("instance", 0));
-        else
-            insertPluginFromXml (*e, host);
+        else if (insertPluginFromXml (*e, host))
+            readSwitch (*slots.back(), *e);
         if (size() > before && e->hasAttribute ("rack")) slotRackFromXml (size() - 1, *e, same);
     }
+    tidySwitches();
     for (auto* x : xml.getChildWithTagNameIterator ("RACK"))
         rackFromXml (x->getIntAttribute ("index", -1), *x);
 }

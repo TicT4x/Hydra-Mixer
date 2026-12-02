@@ -631,6 +631,22 @@ void DevicePicker::buildModel()
         categories.push_back (std::move (cat));
     }
 
+    //--- Soundboard: an input channel that carries Hydra's soundboard (then routed and processed like any input).
+    if (isInput)
+    {
+        Category cat;
+        cat.section = "Software";
+        cat.name = "Soundboard";
+        cat.hint = "The sounds of Hydra's soundboard (Tools > Soundboard). On an input channel they get its effects, "
+                   "fader and routing; choosing it switches the soundboard to play on this input.";
+        Device d;
+        d.name = "Hydra Soundboard";
+        d.stream.kind = IoTarget::Kind::Soundboard;
+        d.options = { { "Stereo", "everything the soundboard plays", d.stream } };
+        cat.devices.push_back (std::move (d));
+        categories.push_back (std::move (cat));
+    }
+
     //--- Network (Hydra Link): streams this computer hears / Hydras it can send to.
     {
         auto& hub = net::Hub::get();
