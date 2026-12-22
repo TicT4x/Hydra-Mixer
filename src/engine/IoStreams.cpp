@@ -422,6 +422,7 @@ public:
     ~DeviceOutput() override { stop(); if (device) device->close(); }
     void start() override    { if (device) device->start (this); }
     void stop() override     { if (device) device->stop(); }
+    void poll() override     { watch.poll (*this); }
 
 private:
     void audioDeviceIOCallbackWithContext (const float* const*, int, float* const* out, int numOut,
@@ -434,6 +435,7 @@ private:
     void audioDeviceError (const juce::String& e) override { error = e; failed = true; }
 
     std::unique_ptr<juce::AudioIODevice> device;
+    StallWatch watch;
 };
 
 //==============================================================================
