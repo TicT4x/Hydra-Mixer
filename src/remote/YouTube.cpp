@@ -850,6 +850,8 @@ struct YouTube::Impl
 
     void run()
     {
+        // A pending target can stay unsent while Edge is closed. Wake once per change.
+        uint32_t observedVersion = 0;
         for (;;)
         {
             std::deque<juce::String> todo;
@@ -859,8 +861,9 @@ struct YouTube::Impl
             {
                 std::unique_lock<std::mutex> l (lock);
                 wake.wait_for (l, std::chrono::milliseconds (target.id.isNotEmpty() ? 50 : 250),
-                               [&] { return quit || ! commands.empty() || ! lists.empty() || targetSent != targetVersion; });
+                               [&] { return quit || ! commands.empty() || ! lists.empty() || observedVersion != targetVersion; });
                 if (quit) break;
+                observedVersion = targetVersion;
                 todo.swap (commands);
                 jobs.swap (lists);
                 want = wanted();
